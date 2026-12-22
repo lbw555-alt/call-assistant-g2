@@ -157,9 +157,19 @@ export class CallAssistantController {
     }
 
     this.screen = 'loading'
-    await this.renderNow()
     this.emitStatus()
-    await this.refreshCalls()
+    // Render가 이미 깨어 있으면 0.5초 안에 목록이 오므로 첫 화면부터 바로 list로 그린다.
+    // 응답이 1.2초 이상 걸릴 때만 안경에 '불러오는 중'을 띄운다.
+    const slowTimer = setTimeout(() => {
+      if (this.screen === 'loading' && !this.pageCreated) {
+        void this.renderNow().catch(() => undefined)
+      }
+    }, 1200)
+    try {
+      await this.refreshCalls()
+    } finally {
+      clearTimeout(slowTimer)
+    }
   }
 
   async applySettings(next: Settings): Promise<void> {
@@ -231,13 +241,13 @@ export class CallAssistantController {
       this.lastRefreshAt = Date.now()
       this.lastError = null
       if (this.screen === 'loading' || this.screen === 'error') this.screen = 'list'
-      if (this.screen === 'list') this.scheduleRender()
       this.emitStatus()
+      if (this.screen === 'list') await this.renderNow()
     } catch (err) {
       this.lastError = (err as Error)?.message ?? '통화 기록을 불러오지 못했습니다.'
       if (this.screen === 'loading') this.screen = 'error'
-      this.scheduleRender()
       this.emitStatus()
+      await this.renderNow()
     }
   }
 
