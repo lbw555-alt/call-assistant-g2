@@ -54,7 +54,7 @@ describe('formatCallListItem', () => {
   })
 
   it('voice item is the documented label', () => {
-    expect(VOICE_ITEM).toBe('🎤 음성 질문하기')
+    expect(VOICE_ITEM).toBe('[음성 질문하기]')
   })
 })
 

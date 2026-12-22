@@ -69,7 +69,7 @@ const SETUP_TEXT =
   '서버 주소와 액세스 키를 입력하고 저장하세요.\n\n' +
   '저장하면 잠시 후 자동으로 연결됩니다.'
 const RECORDING_TEXT =
-  '🎤 음성 질문 녹음 중...\n\n' +
+  '[음성 질문 녹음 중...]\n\n' +
   '통화 기록에 대해 궁금한 것을\n' +
   '지금 말씀하세요. (최대 30초)\n\n' +
   '탭: 질문 끝내기 · 두 번 탭: 취소'
@@ -715,12 +715,18 @@ export class CallAssistantController {
         return
       }
       if (spec.kind === 'list') {
-        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
+        const ok = await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
+        if (!ok) {
+          await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        }
         this.lastLayoutKey = spec.layoutKey
         return
       }
       if (this.lastLayoutKey !== spec.layoutKey) {
-        await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
+        const ok = await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
+        if (!ok) {
+          await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        }
         this.lastLayoutKey = spec.layoutKey
         if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
           await this.upgradeMainText(spec.content)

@@ -72,7 +72,29 @@ async function bootstrap(): Promise<void> {
       store,
       settings,
       onStatus: (snapshot) => {
+        const serverPatch =
+          snapshot.lastRefreshAt !== null && !snapshot.lastError
+            ? {
+                server: 'ok' as const,
+                serverDetail: `연결됨 (${snapshot.callsCount}건)`,
+                callsCount: snapshot.callsCount,
+              }
+            : snapshot.lastError
+              ? {
+                  server: 'error' as const,
+                  serverDetail: snapshot.lastError,
+                }
+              : isSettingsComplete(settings)
+                ? {
+                    server: 'checking' as const,
+                    serverDetail: '서버 연결 확인 중...',
+                  }
+                : {
+                    server: 'unconfigured' as const,
+                    serverDetail: '설정을 저장하면 연결 상태를 확인합니다.',
+                  }
         view.setStatus({
+          ...serverPatch,
           glassesScreen: snapshot.screen,
           lastRefreshAt: snapshot.lastRefreshAt,
           lastError: snapshot.lastError,

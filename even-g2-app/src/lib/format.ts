@@ -45,7 +45,7 @@ export function formatDateTimeSeconds(ms: number | null | undefined): string {
   return `${mm}/${dd} ${hh}:${mi}:${ss}`
 }
 
-export const VOICE_ITEM = '🎤 음성 질문하기'
+export const VOICE_ITEM = '[음성 질문하기]'
 
 /**
  * One list item on the G2: `날짜 시간 · 제목/상대방 [약속]`.
