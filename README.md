@@ -3,6 +3,7 @@
 이븐리얼리티 G2 안경으로 **통화 기록(전사·요약·약속/할 일)을 읽고, 통화 기록에 대해 말로 질문**할 수 있게 하는 프로젝트입니다.
 
 > 2026-12-23: 기존 `Call Assistant G2`(`com.leebyeongug.callassistantg2`) 안경 앱이 계속 먹통·무한로딩으로 꼬여, 안경 앱을 **`Call Secretary G2`(`com.leebyeongug.callsecretaryg2`) v0.1.0**으로 처음부터 다시 만들어 재출시했습니다. 서버·processor·자동 요약 예약은 그대로 `call-assistant-g2-relay.onrender.com`을 씁니다.
+> 2026-12-23 v0.1.1: 목록 200건으로 확대(음성 질문 줄 고정), 목록 스크롤 흔들림 제거(투명 입력 캡처 레이어 + 화면 높이에 맞춘 7줄 페이지), 상세·답변 화면에서도 R1 반지 길게 눌러 음성 질문 시작.
 
 - Google Drive `CallRecordings` 폴더의 통화 오디오 → Gemini(`gemini-2.5-flash`)로 한국어 화자 구분 전사·요약·약속/일정 추출 → 서버에 저장
 - 안경 앱: 최근 통화 목록 → 상세(핵심 요약 · 약속/할 일 · 화자 구분 전사, 페이지 넘김) → `[음성 질문하기]`(안경 마이크 녹음 → 서버 `/ask-audio` → 질문·답변 표시)
@@ -30,7 +31,7 @@ projects/call-assistant-g2/
 │   ├── src/phone/                ← settings.ts(폰 설정 화면), voice-recorder.ts(폰 마이크 녹음)
 │   ├── src/glasses/controller.ts ← 안경 화면·입력·녹음·질문 (목록/상세/녹음/답변)
 │   ├── src/**/*.test.ts          ← vitest 단위·e2e 테스트
-│   └── call-secretary-g2.ehpk    ← 패키징 결과물 (downloads/call-secretary-g2-v0.1.0.ehpk)
+│   └── call-secretary-g2.ehpk    ← 패키징 결과물 (downloads/call-secretary-g2-v0.1.1.ehpk)
 └── processor/
     ├── process_calls.py          ← Drive CallRecordings → Gemini 전사·요약 → 서버 동기화
     └── test_process_calls.py     ← python3 -m unittest 단위 테스트
@@ -57,16 +58,17 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 
 ## 안경 앱 (`even-g2-app/`)
 
-- **매니페스트**: `package_id` `com.leebyeongug.callsecretaryg2`, `name` `Call Secretary G2`, `version` `0.1.0`, `min_sdk_version` `0.0.16`, `min_app_version` `2.5.0`. 권한: `network`(whitelist `https://call-assistant-g2-relay.onrender.com`, `https://*.onrender.com`), `g2-microphone`.
+- **매니페스트**: `package_id` `com.leebyeongug.callsecretaryg2`, `name` `Call Secretary G2`, `version` `0.1.1`, `min_sdk_version` `0.0.16`, `min_app_version` `2.5.0`. 권한: `network`(whitelist `https://call-assistant-g2-relay.onrender.com`, `https://*.onrender.com`), `g2-microphone`.
 - **폰 설정 화면** (`index.html` + `src/phone/settings.ts`):
   - 서버 주소·액세스 키를 저장합니다(Even 앱 WebView에서는 브리지 저장소, 브라우저 미리보기에서는 `localStorage`).
   - **저장** → `GET /health` + `GET /calls`로 연결을 확인하고 최근 통화 5건(날짜·제목 `[약속]` 배지·요약·참석자·약속)을 미리 보여줍니다. **연결 테스트**/**요약 새로고침** 버튼으로 다시 확인합니다.
   - **질문 테스트**: 텍스트 질문 → `POST /ask`, `🎤 음성 질문 (폰 마이크)` → 브리지 `audioControl(true, AudioInputSource.Phone)`(브라우저 미리보기에서는 `getUserMedia` + `MediaRecorder` WebM)로 녹음해 `POST /ask-audio` → 질문·답변·출처 표시.
 - **안경 화면** (`src/glasses/controller.ts`):
-  - **화면 구조**: 전체 화면 `TextContainerProperty` 1개(`containerID` 1, `main`)만 씁니다. 앱이 열리면 먼저 `createStartUpPageContainer`로 '불러오는 중' 화면을 만들고, 이후 화면은 모두 `textContainerUpgrade`로 바꿉니다(검증된 카톡 앱과 같은 방식). 서버가 잠들어 첫 요청이 실패하면 오류 화면을 보여 주고 8초마다 백그라운드 재시도합니다.
-  - **목록**: 맨 위 `[음성 질문하기]`, 그 아래 최근 통화(`MM/DD HH:mm · 제목 [약속]`, 최대 20건, 커서 기준 6개씩 표시). 통화가 없으면 안내 텍스트(탭: 새로고침).
-  - **상세**: 헤더(날짜 · 제목 · `n/N`) / `[핵심 요약]` / `[약속 · 할 일]` / `[전사]`(화자 구분). 각 페이지 본문 ≤ 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자, SDK TextContainer 제한). 스크롤(위/아래)로 페이지 넘김, **탭 또는 두 번 탭 → 목록 복귀**.
-  - **음성 질문**: 목록에서 `[음성 질문하기]`를 선택하면 안경 마이크(`AudioInputSource.Glasses`)로 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). 링 길게 누르기(시작)/떼기(끝)도 지원. **탭 → 목록 복귀**.
+  - **화면 구조(2컨테이너)**: 전체 화면 `TextContainerProperty` 2개를 씁니다 — ① `evt`(`containerID` 1, content `' '`, `isEventCapture: 1`, zOrder 1)는 투명한 입력 캡처 레이어, ② `main`(`containerID` 2, `isEventCapture: 0`, zOrder 2)는 실제 글자가 보이는 컨테이너입니다. 보이는 컨테이너가 입력을 캡처하면 안경 펌웨어가 스와이프마다 그 컨테이너를 자체 스크롤·바운스시켜 우리가 커서를 다시 그릴 때 화면이 흔들리므로, 스크롤이 없는 투명 레이어가 입력을 받고 `main`은 `textContainerUpgrade`로만 갱신합니다. 같은 내용이면 업그레이드를 보내지 않습니다. 앱이 열리면 먼저 `createStartUpPageContainer`로 '불러오는 중' 화면을 만들고, 서버가 잠들어 첫 요청이 실패하면 오류 화면을 보여 주고 8초마다 백그라운드 재시도합니다.
+  - **화면 맞춤**: G2 캔버스 576×288(패딩 4 → 안쪽 568×280, 줄 높이 27px → **10줄**)에 맞춰 모든 줄을 미리 계산해 자릅니다(`src/lib/format.ts`: 글자 폭 표로 `WRAP_WIDTH` 560px 안에 줄바꿈, 페이지당 최대 7줄·700바이트). 펌웨어가 자체적으로 줄바꿈하거나 스크롤할 일이 없습니다. 글자 폭 표는 `@evenrealities/pretext`(개발용 의존성)로 실측 검증합니다.
+  - **목록**: 헤더(`통화 비서 12/200 · 탭: 열기`) + 구분선 + **항상 3번째 줄에 고정된 `[음성 질문하기] · R1 길게`** + 통화 6줄 = 9줄. 최근 통화 최대 **200건**(서버 `GET /calls`는 최대 500건), 커서가 가운데에 머물며 목록이 스크롤됩니다. 통화가 없으면 안내 텍스트(탭: 새로고침).
+  - **상세**: 헤더(`2/7 · 날짜 · 제목`, 페이지 번호를 맨 앞에 두어 잘려도 남음) / 구분선 / 본문 7줄 / 푸터(`위아래: 페이지 · R1 길게: 질문 · 탭: 목록`). `[핵심 요약]` / `[약속 · 할 일]` / `[전사]`(화자 구분). 스크롤(위/아래)로 페이지 넘김, **탭 또는 두 번 탭 → 목록 복귀**.
+  - **음성 질문**: 목록의 고정된 `[음성 질문하기]`를 선택하거나, **목록·상세·답변 화면 어디서든 R1 반지 길게 누르기(시작)/떼기(끝)** 로 안경 마이크(`AudioInputSource.Glasses`) 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). **탭 → 목록 복귀**.
   - 설정이 없으면 설정 안내 화면, 서버에 연결하지 못하면 오류 화면(탭: 다시 불러오기)을 표시합니다.
 
 ## processor (`processor/process_calls.py`)
@@ -109,9 +111,9 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 | 항목 | 결과 |
 |---|---|
 | 서버 테스트 (`cd server && npm test`, node:test) | **35개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`(JSON base64 WAV / 원시 PCM / WebM, 키 없음 안내, Gemini 실패 처리)·404/405/413/CORS·재시작 후 유지 |
-| 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **39개 전체 통과** (5개 파일) — 프로토콜 파서/설정 검증 8, 포맷/페이지네이션 13, 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 8(목록·상세·페이지 넘김·음성 질문→`/ask-audio`→답변·짧은 녹음·폰 마이크 폴백·응답 전 로딩 화면 먼저 그리기·미연결 오류 화면) |
-| 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`) |
-| `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.0.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.0.ehpk` (50,285 bytes) |
+| 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **49개 전체 통과** (5개 파일, v0.1.1) — 프로토콜 파서/설정 검증 8, 포맷/줄바꿈/페이지네이션 17(pretext 실측으로 모든 줄이 568px 안 1줄인지 검증), 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 14(목록·200건 확대·고정 음성 줄·흔들림 방지 캡처 레이어·중복 렌더 생략·상세 페이지 넘김·R1 길게 누르기 상세/답변에서 음성 질문·폰 마이크 폴백·로딩 화면 먼저 그리기·미연결 오류 화면) |
+| 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`, 번들 120KB 유지 — pretext는 테스트 전용) |
+| `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.1.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.1.ehpk` |
 | processor 단위 테스트 (`cd processor && python3 -m unittest`) | **17개 전체 통과** — gog JSON 파싱·검색 명령·다운로드·파일 필터·프롬프트·Gemini inline/Files API 목 모킹·정규화·sync·전체 흐름·신규 없음·파일 오류 계속 |
 | processor 실제 실행(Drive 조회, 키 없이 `--limit 0`) | **성공** — `CallRecordings` 폴더 현재 파일 0개, `{"ok": true, "processed": [], "calls_total": 0}` |
 
@@ -135,7 +137,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
    cd even-g2-app
    npx evenhub create call-secretary-g2.ehpk --name "Call Secretary G2" --tagline "통화 요약·전사 읽기, 음성 질문"
    npx evenhub testers add <본인 이메일>
-   npx evenhub promote 0.1.0 --to beta
+   npx evenhub promote 0.1.1 --to beta
    ```
    (아이콘은 생략 시 임시 아이콘이 들어가며, 정식 제출 시 24×24 PNG — 불투명 `#F4F4F4` 2×2 블록 규칙 — 를 `--icon icon.png`로 지정합니다.)
 3. Even 앱 → Me → Beta tester → 설치 → 앱 실행 → 휴대폰 설정 화면에서 서버 주소·액세스 키 입력 → **저장** → **연결 테스트**로 통화 수 확인.
@@ -148,5 +150,5 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 - **`ACCESS_KEY`가 없을 때**: 서버는 인증을 끄고 모든 요청을 허용합니다(로컬 개발 전용).
 - **안경 마이크 녹음**: `audioControl(true, AudioInputSource.Glasses)`는 `createStartUpPageContainer` 성공 후에만 동작합니다. 실패하면 앱이 자동으로 `AudioInputSource.Phone`으로 폴백합니다. 녹음은 최대 30초, 0.2초 미만은 "너무 짧습니다"로 안내합니다.
 - **설정 저장소**: 새 앱은 `callSecretaryServerUrl`/`callSecretaryAccessKey` 키에 저장하므로 이전 `Call Assistant G2`의 설정과 섞이지 않습니다. 처음 설치 후 폰 설정 화면에서 서버 주소(`https://call-assistant-g2-relay.onrender.com`)와 액세스 키(`call-assistant-g2`)를 다시 한 번 저장해야 합니다.
-- **G2 TextContainer 한도**: 페이지 본문 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자)로 맞췄고, 이를 넘는 전사는 여러 페이지로 나눠 스크롤로 넘깁니다.
+- **G2 TextContainer 한도**: 화면 안쪽 568×280(줄 높이 27px → 10줄)에 맞춰 본문 페이지를 7줄·700바이트 이하로 미리 접고, 각 줄은 560px 안으로 잘라 펌웨어 줄바꿈·스크롤을 유발하지 않습니다. `textContainerUpgrade` 총 길이는 950바이트 이하(SDK 2,000자 한도 및 시뮬레이터 999바이트 한도 아래).
 - **Drive 폴더**: `CallRecordings`(`1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb`, lbw555@gmail.com) — 2026-12-22 생성, 현재 오디오 파일 0개.

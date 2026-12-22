@@ -1,7 +1,7 @@
 {
   "name": "call-secretary-g2-app",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Call Secretary for Even Realities G2: read call summaries/transcripts and ask questions by voice",
   "type": "module",
   "scripts": {
@@ -16,6 +16,7 @@
   },
   "devDependencies": {
     "@evenrealities/evenhub-cli": "0.3.1",
+    "@evenrealities/pretext": "0.1.4",
     "@types/node": "^22.20.8",
     "typescript": "~5.7.3",
     "vite": "^5.4.11",

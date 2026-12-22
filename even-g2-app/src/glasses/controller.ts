@@ -17,14 +17,17 @@ import {
   encodePcmRecording,
 } from '../lib/audio'
 import {
-  MAX_DETAIL_BODY_CHARS,
-  MAX_DETAIL_HEADER_CHARS,
+  MAX_BODY_BYTES,
+  MAX_BODY_LINES,
   VOICE_ITEM,
+  WRAP_WIDTH,
   buildDetailPages,
   formatCallListItem,
   formatDetailHeader,
-  limitChars,
-  paginateLines,
+  paginateScreenLines,
+  textWidthPx,
+  truncateToWidth,
+  wrapLines,
 } from '../lib/format'
 import { isSettingsComplete, type CallRecord, type Settings } from '../lib/protocol'
 import type { StorageBackend } from '../lib/storage'
@@ -57,8 +60,23 @@ const MAX_UPGRADE_TEXT_CHARS = 2000
 // so the glasses recover on their own once the server wakes up.
 const RETRY_DELAY_MS = 8_000
 
-const DETAIL_FOOTER = '스크롤: 페이지 · 탭: 목록'
-const ANSWER_FOOTER = '탭: 목록 · 스크롤: 페이지'
+// Page layout. The visible text container (`main`) never captures input: a
+// transparent full-screen text container (`evt`, content ' ') is the only
+// event-capture container. If the visible container captured input, the
+// firmware would scroll/bounce it on every swipe while our own cursor update
+// re-renders it — the screen visibly shakes.
+const MAIN_CONTAINER_ID = 2
+const MAIN_CONTAINER_NAME = 'main'
+const CAPTURE_CONTAINER_ID = 1
+const CAPTURE_CONTAINER_NAME = 'evt'
+
+// List screen: header + separator + pinned voice item + up to 6 calls = 9 lines.
+const MAX_LIST_CALLS = 200
+const LIST_ROWS = 6
+const VOICE_HINT = ' · R1 길게'
+
+const DETAIL_FOOTER = '위아래: 페이지 · R1 길게: 질문 · 탭: 목록'
+const ANSWER_FOOTER = '위아래: 페이지 · R1 길게: 질문 · 탭: 목록'
 
 const LOADING_TEXT = '통화 기록을 불러오는 중...\n\n서버 연결을 확인하고 있습니다.'
 const SETUP_TEXT =
@@ -98,10 +116,12 @@ function answerHeaderLabel(source: string): string {
 }
 
 /**
- * Glasses-side controller. The whole UI is a single full-screen
- * TextContainerProperty (containerID 1, name 'main'): the startup page is
- * created once with the first screen and every later screen is written with
- * `textContainerUpgrade`, the same pattern the verified Kakao app uses.
+ * Glasses-side controller. The page is created once with two full-screen text
+ * containers: a transparent capture layer (`evt`, isEventCapture 1, content ' ')
+ * that receives every tap/swipe, and the visible `main` container (isEventCapture
+ * 0) written with `textContainerUpgrade`. Because the visible container is not
+ * the capture container, the firmware never scrolls or bounces it on a swipe,
+ * and every screen is pre-fitted to the 10-line G2 text area by hand.
  */
 export class CallAssistantController {
   private readonly bridge: EvenAppBridge
@@ -132,6 +152,7 @@ export class CallAssistantController {
   private unsubscribeHub: (() => void) | null = null
 
   private pageCreated = false
+  private lastRenderedContent: string | null = null
   private renderTimer: ReturnType<typeof setTimeout> | null = null
   private renderQueued = false
   private renderRequested = false
@@ -381,7 +402,7 @@ export class CallAssistantController {
           await this.startVoiceQuestion('menu')
           return
         }
-        const call = this.calls[idx - 1]
+        const call = this.listCalls()[idx - 1]
         if (call) this.openDetail(call)
         return
       }
@@ -417,7 +438,7 @@ export class CallAssistantController {
       await this.startVoiceQuestion('menu')
       return
     }
-    const call = this.calls[selectedIndex - 1]
+    const call = this.listCalls()[selectedIndex - 1]
     if (call) this.openDetail(call)
   }
 
@@ -470,15 +491,21 @@ export class CallAssistantController {
     return this.calls.find((c) => c.id === this.currentCallId) ?? null
   }
 
+  /** The calls shown on the glasses list (most recent first, up to 200). */
+  private listCalls(): CallRecord[] {
+    return this.calls.slice(0, MAX_LIST_CALLS)
+  }
+
   private listItems(): string[] {
-    return [VOICE_ITEM, ...this.calls.slice(0, 20).map(formatCallListItem)]
+    return [VOICE_ITEM, ...this.listCalls().map(formatCallListItem)]
   }
 
   // ------------------------------------------------------------------ voice question
 
   private async startVoiceQuestion(via: 'menu' | 'ring'): Promise<void> {
     if (this.recording || !this.pageCreated) return
-    if (this.screen !== 'list') return
+    // The R1 ring long-press works from the list, a call detail and an answer.
+    if (this.screen !== 'list' && this.screen !== 'detail' && this.screen !== 'answer') return
     this.recording = { chunks: [], bytes: 0, source: 'glasses', via }
     this.screen = 'recording'
     this.scheduleRender()
@@ -577,7 +604,7 @@ export class CallAssistantController {
       lines.push('')
     }
     lines.push(...this.answerText.replace(/\r\n/g, '\n').split('\n'))
-    return paginateLines(lines, MAX_DETAIL_BODY_CHARS)
+    return paginateScreenLines(wrapLines(lines), MAX_BODY_LINES, MAX_BODY_BYTES)
   }
 
   private cleanupOnExit(): void {
@@ -602,28 +629,35 @@ export class CallAssistantController {
       case 'error':
         return `${this.lastError ?? '오류가 발생했습니다.'}\n\n탭: 다시 불러오기 · 두 번 탭: 종료`
       case 'list': {
-        if (this.calls.length === 0) {
+        const calls = this.listCalls()
+        if (calls.length === 0) {
           return (
             '저장된 통화 기록이 없습니다.\n\n' +
             '통화가 동기화되면 여기에 표시됩니다.\n' +
             '탭: 새로고침 · 두 번 탭: 종료'
           )
         }
-        const items = this.listItems()
-        const idx = Math.min(items.length - 1, Math.max(0, this.listIndex))
+        const total = calls.length
+        // 0 = the pinned voice item, 1..total = calls
+        const idx = Math.min(total, Math.max(0, this.listIndex))
         this.listIndex = idx
-        const windowSize = 6
-        const start = Math.max(0, Math.min(idx - 2, items.length - windowSize))
-        const visible = items.slice(start, start + windowSize).map((item, offset) => {
-          const itemIdx = start + offset
-          const prefix = itemIdx === idx ? '▶ ' : '  '
-          return `${prefix}${limitChars(item, 28)}`
-        })
-        return (
-          `통화 비서 (${this.calls.length}건) · 위아래: 이동 · 탭: 열기\n` +
-          `${PAGE_SEPARATOR}\n` +
-          `${visible.join('\n')}`
-        )
+        const callIdx = idx - 1
+        const maxStart = Math.max(0, total - LIST_ROWS)
+        const centered = callIdx < 0 ? 0 : callIdx - Math.floor(LIST_ROWS / 2)
+        const start = Math.min(maxStart, Math.max(0, centered))
+        const header =
+          idx === 0 ? `통화 비서 ${total}건 · 음성 질문 선택` : `통화 비서 ${idx}/${total} · 탭: 열기`
+        const voicePrefix = idx === 0 ? '▶ ' : '  '
+        const rows: string[] = [
+          `${voicePrefix}${truncateToWidth(`${VOICE_ITEM}${VOICE_HINT}`, WRAP_WIDTH - textWidthPx(voicePrefix))}`,
+        ]
+        for (let offset = 0; offset < LIST_ROWS; offset += 1) {
+          const item = calls[start + offset]
+          if (!item) break
+          const prefix = start + offset + 1 === idx ? '▶ ' : '  '
+          rows.push(`${prefix}${truncateToWidth(formatCallListItem(item), WRAP_WIDTH - textWidthPx(prefix))}`)
+        }
+        return `${truncateToWidth(header, WRAP_WIDTH)}\n${PAGE_SEPARATOR}\n${rows.join('\n')}`
       }
       case 'detail': {
         if (!call) return '통화를 찾을 수 없습니다.\n\n탭: 목록'
@@ -632,7 +666,7 @@ export class CallAssistantController {
         }
         const pageText = this.detailPages[this.detailPageIndex] ?? this.detailPages[0] ?? ''
         const header = formatDetailHeader(call, this.detailPageIndex, this.detailPages.length)
-        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${DETAIL_FOOTER}`
+        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${DETAIL_FOOTER}`
       }
       case 'recording':
         return RECORDING_TEXT
@@ -644,8 +678,8 @@ export class CallAssistantController {
         }
         const pageText = this.answerPages[this.answerPageIndex] ?? this.answerPages[0] ?? ''
         const pageLabel = this.answerPages.length > 1 ? ` · ${this.answerPageIndex + 1}/${this.answerPages.length}` : ''
-        const header = limitChars(`${answerHeaderLabel(this.answerSource)}${pageLabel}`, MAX_DETAIL_HEADER_CHARS)
-        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${ANSWER_FOOTER}`
+        const header = truncateToWidth(`${answerHeaderLabel(this.answerSource)}${pageLabel}`, WRAP_WIDTH)
+        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${ANSWER_FOOTER}`
       }
       default:
         return '...'
@@ -653,8 +687,28 @@ export class CallAssistantController {
   }
 
   private buildCreateContainer(content: string): CreateStartUpPageContainer {
-    const text = this.mainTextContainer(content)
-    return new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [text] })
+    // Two text containers, both full screen:
+    //   1. `evt`  — transparent (' ') input surface, the only isEventCapture: 1
+    //               container. It has nothing to scroll, so a temple swipe is
+    //               always a clean scroll event and the firmware never scrolls
+    //               or bounces the screen content.
+    //   2. `main` — the visible text, isEventCapture: 0, updated in place with
+    //               textContainerUpgrade.
+    const capture = new TextContainerProperty({
+      xPosition: 0,
+      yPosition: 0,
+      width: 576,
+      height: 288,
+      borderWidth: 0,
+      paddingLength: 0,
+      containerID: CAPTURE_CONTAINER_ID,
+      containerName: CAPTURE_CONTAINER_NAME,
+      isEventCapture: 1,
+      zOrderIndex: 1,
+      content: ' ',
+    })
+    const main = this.mainTextContainer(content)
+    return new CreateStartUpPageContainer({ containerTotalNum: 2, textObject: [capture, main] })
   }
 
   private mainTextContainer(content: string): TextContainerProperty {
@@ -665,9 +719,10 @@ export class CallAssistantController {
       height: 288,
       borderWidth: 0,
       paddingLength: 4,
-      containerID: 1,
-      containerName: 'main',
-      isEventCapture: 1,
+      containerID: MAIN_CONTAINER_ID,
+      containerName: MAIN_CONTAINER_NAME,
+      isEventCapture: 0,
+      zOrderIndex: 2,
       content: content.slice(0, MAX_REBUILD_TEXT_CHARS),
     })
   }
@@ -675,8 +730,8 @@ export class CallAssistantController {
   private upgradeMainText(content: string): Promise<boolean> {
     return this.bridge.textContainerUpgrade(
       new TextContainerUpgrade({
-        containerID: 1,
-        containerName: 'main',
+        containerID: MAIN_CONTAINER_ID,
+        containerName: MAIN_CONTAINER_NAME,
         content: content.slice(0, MAX_UPGRADE_TEXT_CHARS),
         contentOffset: 0,
         contentLength: 0,
@@ -728,6 +783,7 @@ export class CallAssistantController {
           return
         }
         this.pageCreated = true
+        this.lastRenderedContent = content
         // createStartUpPageContainer accepts at most 1,000 characters, so longer
         // text is finished in place with a 2,000-char upgrade.
         if (content.length > MAX_REBUILD_TEXT_CHARS) {
@@ -735,7 +791,11 @@ export class CallAssistantController {
         }
         return
       }
-      await this.upgradeMainText(content)
+      // Sending the very same text again only makes the firmware redraw (and
+      // snap any scroll position back), so no-op renders are skipped.
+      if (content === this.lastRenderedContent) return
+      const ok = await this.upgradeMainText(content)
+      if (ok) this.lastRenderedContent = content
     })
   }
 }

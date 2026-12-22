@@ -106,7 +106,7 @@ export class SettingsView {
     this.root.innerHTML = `
       <header class="app-header">
         <h1>Call Secretary G2</h1>
-        <span class="badge">v0.1.0 · 통화 비서</span>
+        <span class="badge">v0.1.1 · 통화 비서</span>
       </header>
       ${
         this.preview
@@ -187,7 +187,7 @@ export class SettingsView {
             <li>GitHub의 <code>call-assistant-g2</code> 저장소로 Render Blueprint를 배포합니다(<code>render.yaml</code>). <code>ACCESS_KEY</code>와 <code>GEMINI_API_KEY</code>를 입력합니다.</li>
             <li>Google Drive <code>CallRecordings</code> 폴더에 통화 오디오를 올리고 <code>processor/process_calls.py</code>를 실행하면 전사·요약이 서버로 동기화됩니다.</li>
             <li>이 앱에 서버 주소와 액세스 키를 입력하고 <b>저장</b>합니다. <b>연결 테스트</b>로 통화 수를 확인합니다.</li>
-            <li>안경에서 앱을 열면 최근 통화 목록이 나오고, 맨 위 <b>[음성 질문하기]</b>로 통화 기록에 대해 말로 물어볼 수 있습니다.</li>
+            <li>안경에서 앱을 열면 최근 통화 목록이 나오고, 맨 위에 고정된 <b>[음성 질문하기]</b>를 탭하거나 어느 화면에서든 <b>R1 반지 길게 누르기</b>로 통화 기록에 대해 말로 물어볼 수 있습니다.</li>
           </ol>
         </details>
       </section>
