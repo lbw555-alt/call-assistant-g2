@@ -108,7 +108,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 | 서버 테스트 (`cd server && npm test`, node:test) | **35개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`(JSON base64 WAV / 원시 PCM / WebM, 키 없음 안내, Gemini 실패 처리)·404/405/413/CORS·재시작 후 유지 |
 | 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **38개 전체 통과** (5개 파일) — 프로토콜 파서/설정 검증 8, 포맷/페이지네이션 13, 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 7(목록·상세·페이지 넘김·음성 질문→`/ask-audio`→답변·짧은 녹음·폰 마이크 폴백·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`) |
-| `.ehpk` 패키징 (`npm run pack`) | **성공** — `even-g2-app/call-assistant-g2.ehpk` (50,016 bytes), `downloads/call-assistant-g2-v0.1.0.ehpk`에 복사 |
+| `.ehpk` 패키징 (`npm run pack`) | **성공** — `even-g2-app/call-assistant-g2.ehpk` (50,026 bytes), `downloads/call-assistant-g2-v0.1.0.ehpk`에 복사 |
 | processor 단위 테스트 (`cd processor && python3 -m unittest`) | **17개 전체 통과** — gog JSON 파싱·검색 명령·다운로드·파일 필터·프롬프트·Gemini inline/Files API 목 모킹·정규화·sync·전체 흐름·신규 없음·파일 오류 계속 |
 | processor 실제 실행(Drive 조회, 키 없이 `--limit 0`) | **성공** — `CallRecordings` 폴더 현재 파일 0개, `{"ok": true, "processed": [], "calls_total": 0}` |
 
