@@ -336,15 +336,20 @@ export class CallAssistantController {
       this.scheduleRender()
       return
     }
-    if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
+    // Even G2 delivers taps and double taps on the capturing TextContainer
+    // (`evt`) through `textEvent` as well as `sysEvent`; both must be handled.
+    if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
       await this.handleDoubleClick()
       return
     }
-    if (sysType === OsEventTypeList.LONG_PRESS_EVENT) {
+    if (sysType === OsEventTypeList.LONG_PRESS_EVENT || textType === OsEventTypeList.LONG_PRESS_EVENT) {
       if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.startVoiceQuestion('ring')
       return
     }
-    if (sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
+    if (
+      sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT ||
+      textType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT
+    ) {
       if (sysSource === EventSourceType.TOUCH_EVENT_FROM_RING) await this.finishVoiceQuestion()
       return
     }
@@ -361,7 +366,7 @@ export class CallAssistantController {
       this.handleScroll(-1) // swipe down -> previous page
       return
     }
-    if (sysType === OsEventTypeList.CLICK_EVENT) {
+    if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
       await this.handleClick()
     }
   }

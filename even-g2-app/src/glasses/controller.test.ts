@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { validateEvenHubPageContainer, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
+import { OsEventTypeList, validateEvenHubPageContainer, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { getTextWidth, measureTextWrap } from '@evenrealities/pretext'
 import { CallAssistantController } from './controller'
 import { MAX_PAGE_BYTES, MAX_SCREEN_LINES, SCREEN_INNER_WIDTH, VOICE_ITEM } from '../lib/format'
@@ -356,6 +356,44 @@ describe('CallAssistantController end-to-end with the real server', () => {
     expect(bridge.content).not.toContain('콜 200')
     expect(bridge.content).toContain(`  ${VOICE_ITEM}`)
     expectScreenFits(bridge.content)
+  })
+
+  it('handles single tap and double tap delivered as textEvent (isEventCapture TextContainer)', async () => {
+    const server = await startServer()
+    cleanups.push(server.close)
+    await syncCalls(server.base, [CALL_A])
+
+    const { bridge, controller } = makeController(server.base)
+    await controller.start()
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
+
+    // Even G2 sends taps on the capturing `evt` TextContainer only as textEvent (no sysEvent).
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await waitFor(
+      () => controller.getStatus().screen === 'detail' && bridge.content.includes('[핵심 요약]'),
+      2000,
+      'detail opened by textEvent tap',
+    )
+    expectScreenFits(bridge.content)
+
+    // textEvent double tap in the detail returns to the list.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'list', 4000, 'back to list by textEvent double tap')
+
+    // Move the cursor to the pinned voice item and tap it via textEvent -> recording.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording by textEvent tap')
+
+    // textEvent double tap cancels recording and returns to the list.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
+    await waitFor(() => controller.getStatus().screen === 'list', 2000, 'recording cancelled by textEvent double tap')
+
+    // textEvent double tap on the list asks the OS to confirm exit.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
+    await waitFor(() => bridge.shutdownCalls.length === 1, 2000, 'shutdown by textEvent double tap')
+    expect(bridge.shutdownCalls[0]).toBe(1)
   })
 
   it('shows the setup screen when settings are incomplete', async () => {
