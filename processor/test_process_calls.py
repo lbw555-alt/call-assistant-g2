@@ -273,6 +273,22 @@ class ModelFallbackTests(unittest.TestCase):
                 pc.extract_with_model_fallback("k", Path("x.m4a"), SAMPLE_FILE)
 
 
+    def test_extract_with_model_fallback_raises_daily_quota_when_all_models_exhausted(self):
+        calls = []
+
+        def fake_extract(api_key, audio_path, file_meta, **kwargs):
+            calls.append(kwargs.get("model"))
+            raise urllib.error.HTTPError(
+                "https://x", 429, "Too Many Requests", None,
+                io.BytesIO(b'{"error":{"message":"description: Generate content requests per day limit exceeded on Free Tier."}}'),
+            )
+
+        with mock.patch.object(pc, "extract_from_audio", side_effect=fake_extract):
+            with self.assertRaises(pc.DailyQuotaExhausted):
+                pc.extract_with_model_fallback("k", Path("x.m4a"), SAMPLE_FILE)
+        self.assertEqual(calls, [pc.GEMINI_MODEL, *pc.GEMINI_FALLBACK_MODELS])
+
+
 class NormalizationTests(unittest.TestCase):
     def test_normalize_extraction_builds_call_record(self):
         call = pc.normalize_extraction(SAMPLE_EXTRACTION, SAMPLE_FILE)
@@ -548,6 +564,28 @@ class RunFlowTests(unittest.TestCase):
                 third = pc.run(env=env)
             self.assertEqual(third["empty_skipped"], 0)
             self.assertEqual(third["processed"], [])
+
+    def test_run_stops_quietly_when_all_models_are_daily_exhausted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            f1 = {**SAMPLE_FILE, "id": "f1", "size": "1000"}
+            f2 = {**SAMPLE_FILE, "id": "f2", "name": "b.m4a", "modifiedTime": "2026-12-21T00:00:00.000Z", "size": "1000"}
+
+            def fake_download(file_meta, out_path, **kwargs):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"RIFF")
+                return out_path
+
+            env = {"GEMINI_API_KEY": "k", "CALL_DATA_DIR": str(data_dir)}
+            with mock.patch.object(pc, "list_drive_files", return_value=[f1, f2]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_with_model_fallback", side_effect=pc.DailyQuotaExhausted("all")) as ex:
+                result = pc.run(env=env)
+            self.assertTrue(result["ok"], result)
+            self.assertTrue(result["quota_exhausted"])
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(result["processed"], [])
+            self.assertEqual(ex.call_count, 1)
 
     def test_run_requires_gemini_key(self):
         result = pc.run(env={"CALL_DATA_DIR": "/tmp/does-not-matter"})

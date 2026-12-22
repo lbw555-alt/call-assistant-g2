@@ -623,6 +623,10 @@ def delete_gemini_file(
         pass
 
 
+class DailyQuotaExhausted(RuntimeError):
+    """Every candidate Gemini model hit its free-tier daily request quota."""
+
+
 def _is_daily_quota_error(exc: Exception) -> bool:
     """True when a Gemini 429 is the per-day free-tier quota (not per-minute RPM)."""
     if isinstance(exc, urllib.error.HTTPError):
@@ -650,8 +654,10 @@ def extract_with_model_fallback(
             return extract_from_audio(api_key, audio_path, file_meta, model=model, **kwargs), model
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
-            if idx < len(model_list) - 1 and _is_daily_quota_error(exc):
-                continue
+            if _is_daily_quota_error(exc):
+                if idx < len(model_list) - 1:
+                    continue
+                raise DailyQuotaExhausted(f"daily quota exhausted for all models: {model_list}") from exc
             raise
     assert last_exc is not None
     raise last_exc
@@ -920,6 +926,7 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
         "calls_total": 0,
         "synced": False,
         "empty_skipped": 0,
+        "quota_exhausted": False,
     }
 
     if not api_key:
@@ -998,6 +1005,10 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
                 raise
             try:
                 raw, _model = extract_with_model_fallback(api_key, out_path, file_meta, models=models)
+            except DailyQuotaExhausted:
+                # All free-tier models are out for today: stop quietly (no error).
+                result["quota_exhausted"] = True
+                break
             finally:
                 try:
                     out_path.unlink()
