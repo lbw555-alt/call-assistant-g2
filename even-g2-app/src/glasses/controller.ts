@@ -585,18 +585,34 @@ export class CallAssistantController {
   private buildCreateContainer(spec: PageSpec): CreateStartUpPageContainer {
     if (spec.kind === 'list') {
       return new CreateStartUpPageContainer({
-        containerTotalNum: 1,
-        listObject: [
-          new ListContainerProperty({
+        containerTotalNum: 2,
+        textObject: [
+          new TextContainerProperty({
             xPosition: 0,
             yPosition: 0,
             width: 576,
-            height: 288,
+            height: 56,
             borderWidth: 0,
             paddingLength: 4,
             containerID: 1,
+            containerName: 'list-title',
+            isEventCapture: 0,
+            zOrderIndex: 1,
+            content: limitChars(`통화 기록 (${this.calls.length}건)`, 28),
+          }),
+        ],
+        listObject: [
+          new ListContainerProperty({
+            xPosition: 0,
+            yPosition: 56,
+            width: 576,
+            height: 232,
+            borderWidth: 0,
+            paddingLength: 4,
+            containerID: 2,
             containerName: 'list',
             isEventCapture: 1,
+            zOrderIndex: 2,
             itemContainer: new ListItemContainerProperty({
               itemCount: spec.items.length,
               itemWidth: 576,
@@ -616,18 +632,34 @@ export class CallAssistantController {
   private buildRebuildContainer(spec: PageSpec): RebuildPageContainer {
     if (spec.kind === 'list') {
       return new RebuildPageContainer({
-        containerTotalNum: 1,
-        listObject: [
-          new ListContainerProperty({
+        containerTotalNum: 2,
+        textObject: [
+          new TextContainerProperty({
             xPosition: 0,
             yPosition: 0,
             width: 576,
-            height: 288,
+            height: 56,
             borderWidth: 0,
             paddingLength: 4,
             containerID: 1,
+            containerName: 'list-title',
+            isEventCapture: 0,
+            zOrderIndex: 1,
+            content: limitChars(`통화 기록 (${this.calls.length}건)`, 28),
+          }),
+        ],
+        listObject: [
+          new ListContainerProperty({
+            xPosition: 0,
+            yPosition: 56,
+            width: 576,
+            height: 232,
+            borderWidth: 0,
+            paddingLength: 4,
+            containerID: 2,
             containerName: 'list',
             isEventCapture: 1,
+            zOrderIndex: 2,
             itemContainer: new ListItemContainerProperty({
               itemCount: spec.items.length,
               itemWidth: 576,
