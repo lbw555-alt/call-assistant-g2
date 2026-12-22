@@ -158,18 +158,7 @@ export class CallAssistantController {
 
     this.screen = 'loading'
     this.emitStatus()
-    // Render가 이미 깨어 있으면 0.5초 안에 목록이 오므로 첫 화면부터 바로 list로 그린다.
-    // 응답이 1.2초 이상 걸릴 때만 안경에 '불러오는 중'을 띄운다.
-    const slowTimer = setTimeout(() => {
-      if (this.screen === 'loading' && !this.pageCreated) {
-        void this.renderNow().catch(() => undefined)
-      }
-    }, 1200)
-    try {
-      await this.refreshCalls()
-    } finally {
-      clearTimeout(slowTimer)
-    }
+    await this.refreshCalls()
   }
 
   async applySettings(next: Settings): Promise<void> {
