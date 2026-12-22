@@ -71,6 +71,9 @@ MIME_BY_EXTENSION = {
 }
 MAX_TRANSCRIPT_LINES = 2000
 MAX_TRANSCRIPT_CHARS = 200_000
+# gog drive download responses in the agent runtime are capped at 64 MiB; files
+# larger than this cannot be fetched there, so they are skipped and listed.
+MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
 
 EXTRACTION_PROMPT = """첨부한 오디오는 통화 녹음입니다. 아래 JSON 형식 하나만 출력하세요. 설명이나 마크다운 코드 펜스 없이 JSON만 출력하세요.
 
@@ -138,25 +141,62 @@ def list_drive_files(
     folder_id: str = DRIVE_FOLDER_ID,
     account: str = GOOGLE_ACCOUNT,
     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    page_size: int = 200,
+    max_pages: int = 200,
 ) -> list[dict]:
+    """List every file in the Drive folder, following nextPageToken across pages.
+
+    Drive returns at most ``page_size`` entries per search call, so a single
+    page only sees the newest recordings. Paging through nextPageToken keeps
+    Drive's newest-first order while including the whole back catalogue, so a
+    run can pick up older recordings as well as newly uploaded ones.
+    """
     query = f"'{folder_id}' in parents and trashed = false"
-    cmd = ["gog", "drive", "--account", account, "search", query, "--raw-query", "--max", "200"]
-    proc = run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"gog drive search failed (exit {proc.returncode}): {(proc.stderr or '').strip()[:500]}")
-    envelope = parse_gog_json(proc.stdout)
-    if envelope.get("ok") is False:
-        raise RuntimeError(f"gog drive search error: {envelope.get('message') or envelope.get('code')}")
-    payload = envelope.get("data", envelope)
-    if isinstance(payload, dict) and isinstance(payload.get("raw"), str) and "files" not in payload:
-        payload = parse_gog_json(payload["raw"])
-    if isinstance(payload, dict) and payload.get("saved_to") and not isinstance(payload.get("files"), list):
-        saved_path = workspace_root() / str(payload["saved_to"])
-        if saved_path.exists():
-            saved_env = parse_gog_json(saved_path.read_text(encoding="utf-8"))
-            payload = saved_env.get("data", saved_env)
-    files = payload.get("files") if isinstance(payload, dict) else None
-    return [f for f in (files or []) if isinstance(f, dict)]
+    files_out: list[dict] = []
+    seen: set[str] = set()
+    page_token = ""
+    for _ in range(max(1, max_pages)):
+        cmd = ["gog", "drive", "--account", account, "search", query, "--raw-query", "--max", str(page_size)]
+        if page_token:
+            cmd += ["--page", page_token]
+        proc = run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"gog drive search failed (exit {proc.returncode}): {(proc.stderr or '').strip()[:500]}")
+        envelope = parse_gog_json(proc.stdout)
+        if envelope.get("ok") is False:
+            raise RuntimeError(f"gog drive search error: {envelope.get('message') or envelope.get('code')}")
+        payload = envelope.get("data", envelope)
+        if isinstance(payload, dict) and isinstance(payload.get("raw"), str) and "files" not in payload:
+            payload = parse_gog_json(payload["raw"])
+        if isinstance(payload, dict) and payload.get("saved_to") and not isinstance(payload.get("files"), list):
+            saved_path = workspace_root() / str(payload["saved_to"])
+            if saved_path.exists():
+                saved_env = parse_gog_json(saved_path.read_text(encoding="utf-8"))
+                payload = saved_env.get("data", saved_env)
+        files = payload.get("files") if isinstance(payload, dict) else None
+        if isinstance(files, dict) and isinstance(files.get("items"), list):
+            files = files["items"]
+        for item in files or []:
+            if not isinstance(item, dict):
+                continue
+            fid = str(item.get("id") or "").strip()
+            if fid and fid in seen:
+                continue
+            if fid:
+                seen.add(fid)
+            files_out.append(item)
+        token = ""
+        has_more = None
+        if isinstance(payload, dict):
+            token = str(payload.get("nextPageToken") or "").strip()
+            has_more = payload.get("has_more")
+        if has_more is False or not token:
+            page_token = ""
+            break
+        page_token = token
+    if page_token:
+        print(f"[process_calls] list_drive_files stopped at max_pages={max_pages}; more pages remain", file=sys.stderr)
+    return files_out
 
 
 def is_audio_file(file_meta: dict) -> bool:
@@ -169,14 +209,15 @@ def is_audio_file(file_meta: dict) -> bool:
     return Path(name).suffix.lower() in AUDIO_EXTENSIONS
 
 
-def select_new_files(files: Iterable[dict], processed_ids: set[str]) -> list[dict]:
-    """Audio files not processed yet, oldest first."""
+def select_new_files(files: Iterable[dict], processed_ids: set[str], skipped_ids: set[str] | None = None) -> list[dict]:
+    """Audio files not processed (or skipped) yet, newest first."""
+    excluded = processed_ids | (skipped_ids or set())
     new_files = []
     for f in files:
         if not isinstance(f, dict):
             continue
         file_id = str(f.get("id") or "").strip()
-        if not file_id or file_id in processed_ids:
+        if not file_id or file_id in excluded:
             continue
         if not is_audio_file(f):
             continue
@@ -272,6 +313,40 @@ def load_processed_ids(path: Path) -> set[str]:
 
 def save_processed_ids(path: Path, ids: set[str]) -> None:
     save_json_atomic(path, {"ids": sorted(ids), "updatedAt": iso_now()})
+
+
+def load_skipped_oversized(path: Path) -> dict:
+    data = load_json(path, {"ids": [], "files": []})
+    if not isinstance(data, dict):
+        data = {"ids": [], "files": []}
+    files = [e for e in (data.get("files") or []) if isinstance(e, dict) and e.get("id")]
+    if not files and isinstance(data.get("ids"), list):
+        files = [{"id": str(i)} for i in data["ids"] if str(i).strip()]
+    return {"files": files}
+
+def skipped_oversized_ids(path: Path) -> set[str]:
+    return {str(e.get("id")) for e in load_skipped_oversized(path)["files"]}
+
+def record_skipped_oversized(path: Path, entries: Iterable[dict]) -> None:
+    """Record files skipped for exceeding the 64 MiB download limit (deduped by id)."""
+    by_id = {str(e.get("id")): e for e in load_skipped_oversized(path)["files"]}
+    changed = False
+    for entry in entries:
+        fid = str(entry.get("id") or "").strip()
+        if not fid:
+            continue
+        by_id[fid] = {**entry, "id": fid}
+        changed = True
+    if not changed:
+        return
+    files = sorted(by_id.values(), key=lambda e: str(e.get("modifiedTime") or ""), reverse=True)
+    save_json_atomic(path, {"ids": sorted(by_id), "files": files, "updatedAt": iso_now()})
+
+def _file_size(file_meta: dict) -> int:
+    try:
+        return int(str(file_meta.get("size") or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def load_calls(path: Path) -> list[dict]:
@@ -670,25 +745,69 @@ def event_candidates(call: dict) -> list[dict]:
 # --------------------------------------------------------------------------- server sync
 
 
+def _chunk_calls(calls: list[dict], max_chunk_bytes: int, max_chunk_items: int) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_bytes = 2  # {"calls":[]}
+    for call in calls:
+        try:
+            item_bytes = len(json.dumps(call, ensure_ascii=False).encode("utf-8")) + 1
+        except (TypeError, ValueError):
+            item_bytes = 0
+        if current and (current_bytes + item_bytes > max_chunk_bytes or len(current) >= max_chunk_items):
+            chunks.append(current)
+            current = []
+            current_bytes = 2
+        current.append(call)
+        current_bytes += item_bytes
+    if current:
+        chunks.append(current)
+    return chunks
+
+
 def sync_to_server(
     server_url: str,
     access_key: str,
     calls: list[dict],
     *,
     opener: Callable[..., Any] = urllib.request.urlopen,
-    timeout: int = 30,
+    timeout: int = 60,
+    max_chunk_bytes: int = 2 * 1024 * 1024,
+    max_chunk_items: int = 500,
 ) -> dict:
+    """Push calls to POST /calls/sync in size-bounded chunks (idempotent upsert).
+
+    3,000+ call records exceed the server's JSON body limit in one request, so
+    the list is split into chunks that each stay well under it.
+    """
     url = server_url.rstrip("/") + "/calls/sync"
-    body = json.dumps({"calls": calls}, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={"Content-Type": "application/json", "x-access-key": access_key},
-    )
-    with opener(req, timeout=timeout) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8") or "{}") if raw else {}
+    chunks = _chunk_calls(calls, max_chunk_bytes, max_chunk_items) or [[]]
+    last: dict = {}
+    total_upserted = 0
+    for chunk in chunks:
+        body = json.dumps({"calls": chunk}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Content-Type": "application/json", "x-access-key": access_key},
+        )
+        with opener(req, timeout=timeout) as resp:
+            raw = resp.read()
+            data = json.loads(raw.decode("utf-8") or "{}") if raw else {}
+        if not isinstance(data, dict):
+            data = {}
+        if data.get("ok") is False:
+            raise RuntimeError(f"server sync failed: {data.get('error') or data.get('message') or 'unknown error'}")
+        last = data
+        try:
+            total_upserted += int(data.get("upserted") or 0)
+        except (TypeError, ValueError):
+            pass
+    result = dict(last)
+    result["upserted"] = total_upserted
+    result["chunks"] = len(chunks)
+    return result
 
 
 # --------------------------------------------------------------------------- main flow
@@ -718,8 +837,10 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
 
     calls_path = data_dir / "calls.json"
     processed_path = data_dir / "processed_ids.json"
+    oversized_path = data_dir / "skipped_oversized.json"
     calls = load_calls(calls_path)
     processed_ids = load_processed_ids(processed_path)
+    skipped_ids = skipped_oversized_ids(oversized_path)
 
     try:
         files = list_drive_files(DRIVE_FOLDER_ID, GOOGLE_ACCOUNT)
@@ -730,17 +851,56 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
         return result
 
     audio_files = [f for f in files if isinstance(f, dict) and is_audio_file(f)]
-    new_files = select_new_files(files, processed_ids)
+    new_files = select_new_files(files, processed_ids, skipped_ids)
+
+    # Files over the runtime's 64 MiB download cap are skipped and recorded once.
+    oversized_entries = []
+    remaining_files = []
+    for file_meta in new_files:
+        if _file_size(file_meta) > MAX_DOWNLOAD_BYTES:
+            oversized_entries.append(
+                {
+                    "id": str(file_meta.get("id") or ""),
+                    "name": str(file_meta.get("name") or ""),
+                    "size": _file_size(file_meta),
+                    "modifiedTime": str(file_meta.get("modifiedTime") or file_meta.get("createdTime") or ""),
+                    "reason": "size_over_64MiB",
+                }
+            )
+        else:
+            remaining_files.append(file_meta)
+    if oversized_entries:
+        record_skipped_oversized(oversized_path, oversized_entries)
+        skipped_ids |= {e["id"] for e in oversized_entries}
+    new_files = remaining_files
     if limit is not None:
         new_files = new_files[: max(0, limit)]
     result["skipped"] = max(0, len(audio_files) - len(new_files))
+    result["oversized_skipped"] = len(oversized_entries)
 
     for file_meta in new_files:
         file_id = str(file_meta.get("id") or "")
         file_name = str(file_meta.get("name") or "")
         try:
             out_path = audio_output_path(data_dir, file_meta)
-            download_file(file_meta, out_path, account=GOOGLE_ACCOUNT)
+            try:
+                download_file(file_meta, out_path, account=GOOGLE_ACCOUNT)
+            except Exception as exc:  # noqa: BLE001
+                if re.search(r"413|bodyTooLarge|too large|too big|exceed", str(exc), re.I):
+                    record_skipped_oversized(
+                        oversized_path,
+                        [
+                            {
+                                "id": file_id,
+                                "name": file_name,
+                                "size": _file_size(file_meta),
+                                "modifiedTime": str(file_meta.get("modifiedTime") or file_meta.get("createdTime") or ""),
+                                "reason": "download_too_large",
+                            }
+                        ],
+                    )
+                    skipped_ids.add(file_id)
+                raise
             try:
                 raw = extract_from_audio(api_key, out_path, file_meta)
             finally:
@@ -749,10 +909,16 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
                 except OSError:
                     pass
             call = normalize_extraction(raw, file_meta)
-            upsert_calls(calls, [call])
-            processed_ids.add(file_id)
-            save_json_atomic(processed_path, {"ids": sorted(processed_ids), "updatedAt": iso_now()})
-            save_json_atomic(calls_path, calls)
+            # Merge onto what is on disk right now so a concurrent batch or the
+            # 30-minute scheduled run never loses records.
+            disk_calls = load_calls(calls_path)
+            upsert_calls(disk_calls, [call])
+            disk_ids = load_processed_ids(processed_path)
+            disk_ids.add(file_id)
+            save_json_atomic(processed_path, {"ids": sorted(disk_ids), "updatedAt": iso_now()})
+            save_json_atomic(calls_path, disk_calls)
+            calls = disk_calls
+            processed_ids = disk_ids
             result["processed"].append({"id": call["id"], "fileName": call["fileName"], "title": call["title"]})
             result["new_events"].extend(event_candidates(call))
         except Exception as exc:  # noqa: BLE001 - one bad file must not stop the batch

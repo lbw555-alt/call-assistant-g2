@@ -100,7 +100,45 @@ class GogParsingTests(unittest.TestCase):
         self.assertTrue(pc.is_audio_file(files[3]))
 
         new_files = pc.select_new_files(files, {"old"})
-        self.assertEqual([f["id"] for f in new_files], ["d", "a"])
+        self.assertEqual([f["id"] for f in new_files], ["a", "d"])
+        # skipped ids are excluded too
+        skipped = pc.select_new_files(files, {"old"}, {"a"})
+        self.assertEqual([f["id"] for f in skipped], ["d"])
+
+    def test_list_drive_files_follows_next_page_token_until_done(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if "--page" not in cmd:
+                page1 = {"ok": True, "data": {"files": [{**SAMPLE_FILE, "id": "p1-a"}, {**SAMPLE_FILE, "id": "p1-b"}], "has_more": True, "nextPageToken": "tok-2"}}
+                return completed(json.dumps(page1))
+            if cmd[cmd.index("--page") + 1] == "tok-2":
+                page2 = {"ok": True, "data": {"files": [{**SAMPLE_FILE, "id": "p2-a"}, {**SAMPLE_FILE, "id": "p1-b"}], "has_more": True, "nextPageToken": "tok-3"}}
+                return completed(json.dumps(page2))
+            page3 = {"ok": True, "data": {"files": [{**SAMPLE_FILE, "id": "p3-a"}], "has_more": False}}
+            return completed(json.dumps(page3))
+
+        files = pc.list_drive_files(run=fake_run)
+        self.assertEqual([f["id"] for f in files], ["p1-a", "p1-b", "p2-a", "p3-a"])
+        self.assertEqual(len(calls), 3)
+        self.assertNotIn("--page", calls[0])
+        self.assertIn("tok-2", calls[1])
+        self.assertIn("tok-3", calls[2])
+
+    def test_list_drive_files_reads_saved_to_output_and_stops_without_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp) / "saved.txt"
+            saved.write_text(json.dumps({"ok": True, "data": {"files": [{**SAMPLE_FILE, "id": "saved-1"}], "has_more": False}}), encoding="utf-8")
+            rel = saved.relative_to(Path(tmp))
+
+            def fake_run(cmd, **kwargs):
+                envelope = {"ok": True, "data": {"saved_to": str(rel), "count": 1, "files": {"omitted": "list", "items": 1}, "has_more": False}}
+                return completed(json.dumps(envelope))
+
+            with mock.patch.object(pc, "workspace_root", return_value=Path(tmp)):
+                files = pc.list_drive_files(run=fake_run)
+            self.assertEqual([f["id"] for f in files], ["saved-1"])
 
     def test_download_file_and_sanitize_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -161,7 +199,7 @@ class GeminiTests(unittest.TestCase):
 
         raw = pc.extract_with_inline("test-key", b"RIFF-audio", "audio/wav", "prompt", opener=fake_opener)
         self.assertEqual(raw["title"], "최강훈 과장 통화")
-        self.assertIn("gemini-2.5-flash:generateContent", seen["url"])
+        self.assertIn(f"{pc.GEMINI_MODEL}:generateContent", seen["url"])
         self.assertEqual(seen["headers"]["x-goog-api-key"], "test-key")
         parts = seen["body"]["contents"][0]["parts"]
         self.assertEqual(parts[0]["text"], "prompt")
@@ -274,6 +312,38 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(seen["headers"]["x-access-key"], "secret-key")
         self.assertEqual(seen["body"]["calls"][0]["id"], "file-1")
 
+    def test_sync_to_server_chunks_large_lists(self):
+        bodies = []
+
+        def fake_opener(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8"))
+            bodies.append(body)
+            return FakeResponse({"ok": True, "upserted": len(body["calls"]), "callsCount": 5})
+
+        calls = [{"id": f"c-{i}", "fileName": f"{i}.m4a", "title": "통화", "summary": "x" * 100} for i in range(5)]
+        res = pc.sync_to_server(
+            "https://call-assistant-g2-relay.onrender.com",
+            "secret-key",
+            calls,
+            opener=fake_opener,
+            max_chunk_bytes=400,
+            max_chunk_items=3,
+        )
+        self.assertGreaterEqual(len(bodies), 2)
+        self.assertEqual(sum(len(b["calls"]) for b in bodies), 5)
+        self.assertEqual([c["id"] for b in bodies for c in b["calls"]], [f"c-{i}" for i in range(5)])
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["upserted"], 5)
+        self.assertEqual(res["chunks"], len(bodies))
+
+    def test_sync_to_server_raises_when_a_chunk_fails(self):
+        def fake_opener(req, timeout=60):
+            return FakeResponse({"ok": False, "error": "payload_too_large"})
+
+        calls = [{"id": "c-1", "fileName": "1.m4a"}]
+        with self.assertRaises(RuntimeError):
+            pc.sync_to_server("https://x", "k", calls, opener=fake_opener)
+
 
 class RunFlowTests(unittest.TestCase):
     def test_run_processes_new_files_saves_state_and_syncs(self):
@@ -337,6 +407,60 @@ class RunFlowTests(unittest.TestCase):
             self.assertEqual(second["processed"], [])
             self.assertEqual(second["new_events"], [])
             self.assertEqual(second["calls_total"], 1)
+
+    def test_run_skips_and_records_oversized_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            big = {**SAMPLE_FILE, "id": "big", "name": "big.m4a", "size": str(pc.MAX_DOWNLOAD_BYTES + 1)}
+            small = {**SAMPLE_FILE, "id": "small", "name": "small.m4a", "modifiedTime": "2026-12-21T00:00:00.000Z", "size": "1000"}
+
+            def fake_download(file_meta, out_path, **kwargs):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"RIFF")
+                return out_path
+
+            env = {"GEMINI_API_KEY": "k", "CALL_DATA_DIR": str(data_dir)}
+            with mock.patch.object(pc, "list_drive_files", return_value=[big, small]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_from_audio", return_value=SAMPLE_EXTRACTION):
+                result = pc.run(env=env)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual([p["id"] for p in result["processed"]], ["small"])
+            self.assertEqual(result["oversized_skipped"], 1)
+            skipped = json.loads((data_dir / "skipped_oversized.json").read_text(encoding="utf-8"))
+            self.assertEqual(skipped["ids"], ["big"])
+            # Next run does not attempt the oversized file again.
+            with mock.patch.object(pc, "list_drive_files", return_value=[big, small]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_from_audio", return_value=SAMPLE_EXTRACTION):
+                second = pc.run(env=env)
+            self.assertEqual(second["oversized_skipped"], 0)
+            self.assertEqual(second["processed"], [])
+
+    def test_run_merges_records_written_to_disk_by_a_concurrent_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            other = {"id": "other", "fileName": "other.m4a", "recordedAt": "2026-12-22T10:00:00.000Z", "title": "동시 실행", "summary": "", "actionItems": [], "events": [], "transcript": []}
+
+            def fake_extract(api_key, audio_path, file_meta, **kwargs):
+                # Another run saves a record while this one is waiting on Gemini.
+                pc.save_json_atomic(data_dir / "calls.json", [other])
+                return SAMPLE_EXTRACTION
+
+            def fake_download(file_meta, out_path, **kwargs):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"RIFF")
+                return out_path
+
+            env = {"GEMINI_API_KEY": "k", "CALL_DATA_DIR": str(data_dir)}
+            with mock.patch.object(pc, "list_drive_files", return_value=[SAMPLE_FILE]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_from_audio", side_effect=fake_extract):
+                result = pc.run(env=env)
+            self.assertTrue(result["ok"], result)
+            saved = json.loads((data_dir / "calls.json").read_text(encoding="utf-8"))
+            self.assertEqual({c["id"] for c in saved}, {"other", "file-1"})
+            self.assertEqual(result["calls_total"], 2)
 
     def test_run_requires_gemini_key(self):
         result = pc.run(env={"CALL_DATA_DIR": "/tmp/does-not-matter"})

@@ -15,7 +15,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 
 const DB_VERSION = 1;
-const MAX_CALLS = 500;
+const MAX_CALLS = 5000;
 const MAX_TRANSCRIPT_LINES = 2000;
 const MAX_TRANSCRIPT_CHARS = 200_000;
 

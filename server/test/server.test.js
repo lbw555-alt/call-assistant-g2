@@ -172,6 +172,67 @@ test('POST /calls/sync upserts idempotently and GET /calls returns the documente
   }
 });
 
+test('GET /calls supports optional newest-first pagination', async () => {
+  const srv = await startApp();
+  try {
+    const calls = [
+      { ...CALL_1, id: 'p-1', recordedAt: '2026-12-22T00:00:00.000Z' },
+      { ...CALL_1, id: 'p-2', recordedAt: '2026-12-21T00:00:00.000Z' },
+      { ...CALL_1, id: 'p-3', recordedAt: '2026-12-20T00:00:00.000Z' },
+      { ...CALL_1, id: 'p-4', recordedAt: '2026-12-19T00:00:00.000Z' },
+    ];
+    await api(srv.base, 'POST', '/calls/sync', { headers: AUTH, body: calls });
+
+    const page = await api(srv.base, 'GET', '/calls?offset=1&limit=2', { headers: AUTH });
+    assert.equal(page.status, 200);
+    assert.deepEqual(page.json.calls.map((c) => c.id), ['p-2', 'p-3']);
+    assert.equal(page.json.total, 4);
+    assert.equal(page.json.callsCount, 4);
+    assert.equal(page.json.offset, 1);
+    assert.equal(page.json.limit, 2);
+    assert.equal(page.json.hasMore, true);
+
+    const last = await api(srv.base, 'GET', '/calls?offset=3&limit=10', { headers: AUTH });
+    assert.deepEqual(last.json.calls.map((c) => c.id), ['p-4']);
+    assert.equal(last.json.hasMore, false);
+
+    // No params: the full list, same shape as before.
+    const full = await api(srv.base, 'GET', '/calls', { headers: AUTH });
+    assert.equal(full.json.calls.length, 4);
+    assert.equal(full.json.total, undefined);
+
+    const bad = await api(srv.base, 'GET', '/calls?limit=abc', { headers: AUTH });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.json.error, 'invalid_limit');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('POST /calls/sync accepts payloads larger than 4 MB (full-list resync)', async () => {
+  const srv = await startApp();
+  try {
+    const bigText = '가'.repeat(200_000);
+    const bulky = [];
+    for (let i = 0; i < 25; i += 1) {
+      bulky.push({
+        ...CALL_1,
+        id: `bulk-${i}`,
+        recordedAt: `2026-12-${String((i % 20) + 1).padStart(2, '0')}T00:00:00.000Z`,
+        transcript: [{ speaker: '화자1', text: bigText }],
+      });
+    }
+    const raw = JSON.stringify({ calls: bulky });
+    assert.ok(Buffer.byteLength(raw) > 4 * 1024 * 1024);
+    const res = await api(srv.base, 'POST', '/calls/sync', { headers: { ...AUTH, 'content-type': 'application/json' }, raw });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.upserted, 25);
+    assert.equal(res.json.callsCount, 25);
+  } finally {
+    await srv.close();
+  }
+});
+
 test('POST /calls/sync rejects bodies that contain no call at all', async () => {
   const srv = await startApp();
   try {
@@ -237,9 +298,9 @@ test('POST /ask uses Gemini when GEMINI_API_KEY is set and falls back on failure
     assert.equal(res.status, 200);
     assert.equal(res.json.source, 'gemini');
     assert.equal(res.json.answer, 'Gemini 답변입니다.');
-    assert.equal(res.json.model, 'gemini-2.5-flash');
+    assert.equal(res.json.model, 'gemini-3.5-flash-lite');
     assert.equal(seen.length, 1);
-    assert.match(seen[0].url, /gemini-2\.5-flash:generateContent/);
+    assert.match(seen[0].url, /gemini-3\.5-flash-lite:generateContent/);
     assert.equal(seen[0].init.headers['x-goog-api-key'], 'gemini-test-key');
   } finally {
     await srv.close();

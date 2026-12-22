@@ -44,13 +44,14 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 | 메서드·경로 | 요청 | 응답 |
 |---|---|---|
 | `GET /health` | — | `{ "ok": true, "callsCount": 1, "updatedAt": 1766390400000 }` |
-| `GET /calls` | 헤더 인증 | `{ "ok": true, "callsCount": 1, "updatedAt": …, "calls": [CallRecord…] }` |
+| `GET /calls` | 헤더 인증, 선택 `?offset=0&limit=200` | `{ "ok": true, "callsCount": 1, "updatedAt": …, "calls": [CallRecord…] }` — `limit`/`offset`을 주면 최신순 페이지 슬라이스와 `total`, `offset`, `limit`, `hasMore`를 함께 반환 |
 | `POST /calls/sync` | 통화 배열 / `{ "calls": [...] }` / `{ "call": {...} }` / 통화 객체 하나 | `{ "ok": true, "upserted": 1, "rejected": 0, "callsCount": 1, "updatedAt": … }` |
 | `POST /ask` | `{ "question": "항공편은 언제 출발해?" }` | `{ "ok": true, "question": …, "answer": …, "source": "gemini" \| "fallback", "usedCalls": [...] }` |
 | `POST /ask-audio` | JSON `{ "audioBase64": "...", "mimeType": "audio/wav" }` 또는 바이너리 본문(`Content-Type: audio/wav \| audio/webm \| audio/pcm; rate=16000`) | `{ "ok": true, "question": "받아쓴 질문", "answer": "답변", "source": "gemini" \| "unavailable" \| "error" }` |
 
 **CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
 
+- **최대 보관 건수**: 서버는 통화 기록을 5,000건까지 보관합니다(`store.js` `MAX_CALLS = 5000`, 넘으면 오래된 것부터 삭제). `POST /calls/sync` 본문 한도는 16 MB이고, processor는 3,000건 이상도 2 MB 이하 청크로 나눠 보냅니다.
 - **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.
 - **`POST /ask`**: `GEMINI_API_KEY`가 있으면 저장된 통화 기록 컨텍스트(최신 통화부터 최대 12,000자)와 함께 `gemini-2.5-flash`에 질문합니다. 키가 없거나 Gemini 호출이 실패하면 제목·참석자·요약·할 일·약속·전사에서 질문 키워드를 찾아(한국어 조사 제거) 관련 통화를 요약하는 폴백 답변을 반환합니다.
 - **`POST /ask-audio`**: 오디오를 `inline_data`로 Gemini에 보내 (1) 질문 받아쓰기와 (2) 통화 기록 기반 답변을 JSON으로 받습니다. 원시 PCM(16 kHz s16le mono)은 서버가 44바이트 WAV 헤더를 붙여 보냅니다. `GEMINI_API_KEY`가 없으면 `source: "unavailable"`과 안내 메시지를 반환합니다.
@@ -66,7 +67,7 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 - **안경 화면** (`src/glasses/controller.ts`):
   - **화면 구조(2컨테이너)**: 전체 화면 `TextContainerProperty` 2개를 씁니다 — ① `evt`(`containerID` 1, content `' '`, `isEventCapture: 1`, zOrder 1)는 투명한 입력 캡처 레이어, ② `main`(`containerID` 2, `isEventCapture: 0`, zOrder 2)는 실제 글자가 보이는 컨테이너입니다. 보이는 컨테이너가 입력을 캡처하면 안경 펌웨어가 스와이프마다 그 컨테이너를 자체 스크롤·바운스시켜 우리가 커서를 다시 그릴 때 화면이 흔들리므로, 스크롤이 없는 투명 레이어가 입력을 받고 `main`은 `textContainerUpgrade`로만 갱신합니다. 같은 내용이면 업그레이드를 보내지 않습니다. 앱이 열리면 먼저 `createStartUpPageContainer`로 '불러오는 중' 화면을 만들고, 서버가 잠들어 첫 요청이 실패하면 오류 화면을 보여 주고 8초마다 백그라운드 재시도합니다.
   - **화면 맞춤**: G2 캔버스 576×288(패딩 4 → 안쪽 568×280, 줄 높이 27px → **10줄**)에 맞춰 모든 줄을 미리 계산해 자릅니다(`src/lib/format.ts`: 글자 폭 표로 `WRAP_WIDTH` 560px 안에 줄바꿈, 페이지당 최대 7줄·700바이트). 펌웨어가 자체적으로 줄바꿈하거나 스크롤할 일이 없습니다. 글자 폭 표는 `@evenrealities/pretext`(개발용 의존성)로 실측 검증합니다.
-  - **목록**: 헤더(`통화 비서 12/200 · 탭: 열기`) + 구분선 + **항상 3번째 줄에 고정된 `[음성 질문하기] · R1 길게`** + 통화 6줄 = 9줄. 최근 통화 최대 **200건**(서버 `GET /calls`는 최대 500건), 커서가 가운데에 머물며 목록이 스크롤됩니다. 통화가 없으면 안내 텍스트(탭: 새로고침).
+  - **목록**: 헤더(`통화 비서 12/200 · 탭: 열기`) + 구분선 + **항상 3번째 줄에 고정된 `[음성 질문하기] · R1 길게`** + 통화 6줄 = 9줄. 최근 통화 최대 **200건**(서버는 5,000건까지 보관, `GET /calls?limit=200`으로 페이지 조회 가능), 커서가 가운데에 머물며 목록이 스크롤됩니다. 통화가 없으면 안내 텍스트(탭: 새로고침).
   - **상세**: 헤더(`2/7 · 날짜 · 제목`, 페이지 번호를 맨 앞에 두어 잘려도 남음) / 구분선 / 본문 7줄 / 푸터(`위아래: 페이지 · R1 길게: 질문 · 탭: 목록`). `[핵심 요약]` / `[약속 · 할 일]` / `[전사]`(화자 구분). 스크롤(위/아래)로 페이지 넘김, **탭 또는 두 번 탭 → 목록 복귀**.
   - **음성 질문**: 목록의 고정된 `[음성 질문하기]`를 선택하거나, **목록·상세·답변 화면 어디서든 R1 반지 길게 누르기(시작)/떼기(끝)** 로 안경 마이크(`AudioInputSource.Glasses`) 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). **탭 → 목록 복귀**.
   - 설정이 없으면 설정 안내 화면, 서버에 연결하지 못하면 오류 화면(탭: 다시 불러오기)을 표시합니다.
@@ -86,12 +87,12 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 
 동작 순서:
 
-1. `gog drive --account lbw555@gmail.com search "'1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb' in parents and trashed = false" --raw-query --max 200`로 `CallRecordings` 폴더를 조회합니다.
-2. `data/call-assistant/processed_ids.json`에 없는 신규 오디오 파일(확장자·`audio/*` MIME 기준)만 고릅니다.
+1. `gog drive --account lbw555@gmail.com search "'1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb' in parents and trashed = false" --raw-query --max 200`으로 `CallRecordings` 폴더를 조회하고, `nextPageToken`을 따라가며 **전체 페이지**를 모읍니다(최신순 유지, 3,000건 이상).
+2. `data/call-assistant/processed_ids.json`에 없는 신규 오디오 파일(확장자·`audio/*` MIME 기준)만 최신순으로 고릅니다. 크기가 64 MiB를 넘어 내려받을 수 없는 파일(런타임 다운로드 응답 한도)은 건너뛰고 `data/call-assistant/skipped_oversized.json`에 id·이름·크기·사유를 기록해 다음 실행에서 다시 시도하지 않습니다.
 3. `gog drive --account lbw555@gmail.com download <id> --out data/call-assistant/audio/<id>_<파일명> --overwrite`로 받습니다.
 4. Gemini `gemini-2.5-flash`에 보냅니다 — 14 MB 이하는 `inline_data`, 그보다 크면 Files API(리줌 가능 업로드 → ACTIVE 대기 → `file_data` → 삭제). 프롬프트가 JSON 하나만 출력하도록 요구합니다: `title`, `participants`, `summary`, `actionItems`, `events`(`{title,date,time,location}`), `transcript`(`{speaker,text}`).
 5. 결과를 정규화해 `data/call-assistant/calls.json`에 누적(같은 id는 대체)하고 `processed_ids.json`을 갱신합니다. 받은 오디오 임시 파일은 처리 후 삭제합니다.
-6. `CALL_SERVER_URL`이 있으면 `calls.json` 전체를 `POST /calls/sync`로 보냅니다(신규 파일이 없어도 매 실행마다 → 서버 재시작 복구).
+6. `CALL_SERVER_URL`이 있으면 `calls.json` 전체를 `POST /calls/sync`로 2 MB 이하 청크로 나눠 보냅니다(신규 파일이 없어도 매 실행마다 → 서버 재시작 복구). 저장 직전에 디스크의 `calls.json`·`processed_ids.json`을 다시 읽어 병합하므로 동시에 도는 배치/예약 작업의 기록을 덮어쓰지 않습니다.
 7. stdout에 결과 JSON을 출력합니다:
    ```json
    {
@@ -151,4 +152,4 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 - **안경 마이크 녹음**: `audioControl(true, AudioInputSource.Glasses)`는 `createStartUpPageContainer` 성공 후에만 동작합니다. 실패하면 앱이 자동으로 `AudioInputSource.Phone`으로 폴백합니다. 녹음은 최대 30초, 0.2초 미만은 "너무 짧습니다"로 안내합니다.
 - **설정 저장소**: 새 앱은 `callSecretaryServerUrl`/`callSecretaryAccessKey` 키에 저장하므로 이전 `Call Assistant G2`의 설정과 섞이지 않습니다. 처음 설치 후 폰 설정 화면에서 서버 주소(`https://call-assistant-g2-relay.onrender.com`)와 액세스 키(`call-assistant-g2`)를 다시 한 번 저장해야 합니다.
 - **G2 TextContainer 한도**: 화면 안쪽 568×280(줄 높이 27px → 10줄)에 맞춰 본문 페이지를 7줄·700바이트 이하로 미리 접고, 각 줄은 560px 안으로 잘라 펌웨어 줄바꿈·스크롤을 유발하지 않습니다. `textContainerUpgrade` 총 길이는 950바이트 이하(SDK 2,000자 한도 및 시뮬레이터 999바이트 한도 아래).
-- **Drive 폴더**: `CallRecordings`(`1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb`, lbw555@gmail.com) — 2026-12-22 생성, 현재 오디오 파일 0개.
+- **Drive 폴더**: `CallRecordings`(`1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb`, lbw555@gmail.com) — 3,000건 이상의 통화 녹음(.m4a)이 있으며, processor가 페이지네이션으로 전체를 조회합니다.

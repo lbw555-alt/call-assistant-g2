@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { CallStore, normalizeCall } = require('../src/store');
+const { CallStore, normalizeCall, MAX_CALLS } = require('../src/store');
 
 function tmpDb(name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'call-assistant-store-'));
@@ -112,6 +112,23 @@ test('persistence: a new store instance reads the saved db back', () => {
   assert.equal(second.updatedAt, 5_000);
   assert.equal(second.get('drive-file-1').summary, SAMPLE.summary);
   assert.equal(second.list()[0].transcript.length, 2);
+});
+
+test('MAX_CALLS is 5000 and the cap drops the oldest records first', () => {
+  assert.equal(MAX_CALLS, 5000);
+  const store = new CallStore({ dbPath: '', now: () => 1 });
+  const items = [];
+  for (let i = 0; i < 5003; i += 1) {
+    const day = new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+    items.push({ id: `c-${i}`, fileName: `${i}.m4a`, recordedAt: day, title: `통화 ${i}` });
+  }
+  const res = store.upsertMany(items);
+  assert.equal(res.callsCount, 5000);
+  assert.equal(store.count(), 5000);
+  assert.equal(store.get('c-0'), null);
+  assert.equal(store.get('c-2'), null);
+  assert.ok(store.get('c-3'));
+  assert.ok(store.get('c-5002'));
 });
 
 test('persistence: a corrupted db file falls back to an empty store without throwing', () => {

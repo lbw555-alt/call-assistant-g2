@@ -17,7 +17,7 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { CallStore } = require('./store');
+const { CallStore, MAX_CALLS } = require('./store');
 const {
   DEFAULT_MODEL,
   NO_KEY_AUDIO_MESSAGE,
@@ -31,6 +31,8 @@ const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
 
 const MAX_JSON_BYTES = 4 * 1024 * 1024;
+// /calls/sync accepts the processor's chunked uploads (and a full-list resync).
+const MAX_SYNC_BYTES = 16 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
 const MAX_QUESTION_CHARS = 2000;
 
@@ -289,11 +291,46 @@ function createApp(options = {}) {
           sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
           return;
         }
+        const all = store.list();
+        const total = all.length;
+        const limitRaw = url.searchParams.get('limit');
+        const offsetRaw = url.searchParams.get('offset');
+        if (limitRaw === null && offsetRaw === null) {
+          sendJson(res, 200, {
+            ok: true,
+            callsCount: store.count(),
+            updatedAt: store.updatedAt,
+            calls: all,
+          });
+          return;
+        }
+        // Optional newest-first pagination: /calls?offset=0&limit=200
+        let offset = 0;
+        let limit = total;
+        if (offsetRaw !== null) {
+          if (!/^\d+$/.test(offsetRaw.trim())) {
+            sendJson(res, 400, { ok: false, error: 'invalid_offset' });
+            return;
+          }
+          offset = Number.parseInt(offsetRaw, 10);
+        }
+        if (limitRaw !== null) {
+          if (!/^\d+$/.test(limitRaw.trim())) {
+            sendJson(res, 400, { ok: false, error: 'invalid_limit' });
+            return;
+          }
+          limit = Math.min(Number.parseInt(limitRaw, 10), MAX_CALLS);
+        }
+        const page = all.slice(offset, offset + limit);
         sendJson(res, 200, {
           ok: true,
           callsCount: store.count(),
+          total,
+          offset,
+          limit,
+          hasMore: offset + page.length < total,
           updatedAt: store.updatedAt,
-          calls: store.list(),
+          calls: page,
         });
         return;
       }
@@ -303,7 +340,7 @@ function createApp(options = {}) {
           sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
           return;
         }
-        const parsed = parseJsonBuffer(await readBody(req, MAX_JSON_BYTES));
+        const parsed = parseJsonBuffer(await readBody(req, MAX_SYNC_BYTES));
         const result = store.upsertMany(parsed);
         if (result.upserted === 0 && result.rejected > 0) {
           sendJson(res, 400, { ok: false, error: 'invalid_calls' });
@@ -361,5 +398,6 @@ module.exports = {
   SERVICE_NAME,
   SERVICE_VERSION,
   MAX_JSON_BYTES,
+  MAX_SYNC_BYTES,
   MAX_AUDIO_BYTES,
 };
