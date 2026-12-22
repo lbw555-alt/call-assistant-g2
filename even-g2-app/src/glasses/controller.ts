@@ -109,6 +109,7 @@ export class CallAssistantController {
   private screen: Screen = 'loading'
   private calls: CallRecord[] = []
   private currentCallId: string | null = null
+  private listIndex = 1
   private detailPages: string[] = []
   private detailPageIndex = 0
   private answerPages: string[] = []
@@ -327,9 +328,21 @@ export class CallAssistantController {
 
   private async handleClick(): Promise<void> {
     switch (this.screen) {
-      case 'list':
-        if (this.calls.length === 0) await this.refreshCalls()
+      case 'list': {
+        if (this.calls.length === 0) {
+          await this.refreshCalls()
+          return
+        }
+        const items = this.listItems()
+        const idx = Math.min(items.length - 1, Math.max(0, this.listIndex))
+        if (idx === 0) {
+          await this.startVoiceQuestion('menu')
+          return
+        }
+        const call = this.calls[idx - 1]
+        if (call) this.openDetail(call)
         return
+      }
       case 'detail':
       case 'answer':
         this.returnToList()
@@ -367,6 +380,15 @@ export class CallAssistantController {
   }
 
   private handleScroll(delta: number): void {
+    if (this.screen === 'list') {
+      const items = this.listItems()
+      if (items.length <= 1) return
+      const next = Math.min(items.length - 1, Math.max(0, this.listIndex + delta))
+      if (next === this.listIndex) return
+      this.listIndex = next
+      this.scheduleRender()
+      return
+    }
     if (this.screen === 'detail') {
       if (this.detailPages.length <= 1) return
       const next = Math.min(this.detailPages.length - 1, Math.max(0, this.detailPageIndex + delta))
@@ -549,7 +571,21 @@ export class CallAssistantController {
               '탭: 새로고침 · 두 번 탭: 종료',
           }
         }
-        return { kind: 'list', layoutKey: 'list', items: this.listItems().map((item) => limitChars(item, 64)) }
+        const items = this.listItems()
+        const idx = Math.min(items.length - 1, Math.max(0, this.listIndex))
+        this.listIndex = idx
+        const windowSize = 6
+        const start = Math.max(0, Math.min(idx - 2, items.length - windowSize))
+        const visible = items.slice(start, start + windowSize).map((item, offset) => {
+          const itemIdx = start + offset
+          const prefix = itemIdx === idx ? '▶ ' : '  '
+          return `${prefix}${limitChars(item, 28)}`
+        })
+        const content =
+          `통화 비서 (${this.calls.length}건) · 위아래: 이동 · 탭: 열기\n` +
+          `${PAGE_SEPARATOR}\n` +
+          `${visible.join('\n')}`
+        return { kind: 'text', layoutKey: 'text', content }
       }
       case 'detail': {
         if (!call) {

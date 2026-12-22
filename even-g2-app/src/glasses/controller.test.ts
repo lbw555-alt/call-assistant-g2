@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { CallAssistantController } from './controller'
-import { VOICE_ITEM, formatCallListItem } from '../lib/format'
+import { VOICE_ITEM } from '../lib/format'
 import type { Settings } from '../lib/protocol'
 import type { StorageBackend } from '../lib/storage'
 
@@ -181,15 +181,13 @@ describe('CallAssistantController end-to-end with the real server', () => {
     const { bridge, controller } = makeController(server.base)
     await controller.start()
 
-    await waitFor(() => bridge.listItems.length === 3, 4000, 'call list')
-    expect(bridge.listItems[0]).toBe(VOICE_ITEM)
-    expect(bridge.listItems[1]).toBe(formatCallListItem(CALL_A))
-    expect(bridge.listItems[1]).toContain('[약속]')
-    expect(bridge.listItems[2]).toBe(formatCallListItem(CALL_B))
-    expect(bridge.listItems[2]).not.toContain('[약속]')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (2건)'), 4000, 'call list')
+    expect(bridge.content).toContain(VOICE_ITEM)
+    expect(bridge.content).toContain('최강훈 과장')
+    expect(bridge.content).toContain('아내와 통화')
 
-    // Tap the first call -> detail with summary, events and speaker-labelled transcript.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 1 } })
+    // Tap the first call (default cursor index 1) -> detail with summary, events and speaker-labelled transcript.
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.includes('[핵심 요약]'), 2000, 'detail')
     expect(bridge.content).toContain('최강훈 과장 통화')
     expect(bridge.content).toContain('4월 유럽 출장 일정과 항공편을 논의했다.')
@@ -200,11 +198,13 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     // Tap in detail -> back to the list.
     bridge.emit({ sysEvent: {} })
-    await waitFor(() => controller.getStatus().screen === 'list' && bridge.listItems.length === 3, 4000, 'back to list')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (2건)'), 4000, 'back to list')
 
-    // Open the second call (no events): placeholder section is shown.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 2 } })
-    await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.includes('아내와 통화'), 2000, 'detail B')
+    // Move down to the second call and tap to open.
+    bridge.emit({ textEvent: { eventType: 1 } })
+    await waitFor(() => bridge.content.includes('▶ 12/20 21:00'), 2000, 'cursor moved')
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.includes('[핵심 요약]') && bridge.content.includes('아내와 통화'), 2000, 'detail B')
     expect(bridge.content).toContain('(추출된 약속/할 일 없음)')
 
     // Double tap in detail -> back to list; double tap on list -> exit confirmation.
@@ -233,8 +233,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     const { bridge, controller } = makeController(server.base)
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 2, 4000, 'list')
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 1 } })
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (1건)'), 4000, 'list')
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'detail' && /\d\/\d+/.test(bridge.content.split('\n')[0]), 2000, 'detail page 1')
     expect(bridge.content.split('\n')[0]).toContain('1/')
 
@@ -270,10 +270,12 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     const { bridge, controller } = makeController(server.base)
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 2, 4000, 'list')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (1건)'), 4000, 'list')
 
-    // Select the voice item at the top of the list.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    // Move cursor up to the voice item (index 0) and tap.
+    bridge.emit({ textEvent: { eventType: 2 } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
     await waitFor(() => bridge.audioControlCalls.length === 1, 1000, 'audioControl(true)')
     expect(bridge.audioControlCalls[0]).toEqual({ isOpen: true, source: 'glasses' })
@@ -302,7 +304,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     // Tap on the answer -> back to the list.
     bridge.emit({ sysEvent: {} })
-    await waitFor(() => controller.getStatus().screen === 'list' && bridge.listItems.length === 2, 4000, 'back to list')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (1건)'), 4000, 'back to list')
   })
 
   it('shows the guidance answer when the server has no GEMINI_API_KEY, and rejects a too-short recording', async () => {
@@ -312,10 +314,12 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     const { bridge, controller } = makeController(server.base)
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 2, 4000, 'list')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (1건)'), 4000, 'list')
 
-    // Too-short recording: tap right after the mic opens.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    // Too-short recording: move cursor to voice item (index 0), tap, then tap right after the mic opens.
+    bridge.emit({ textEvent: { eventType: 2 } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
     bridge.emit({ sysEvent: {} })
     await waitFor(
@@ -328,7 +332,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => controller.getStatus().screen === 'list', 4000, 'list again')
 
     // Normal-length recording without a server Gemini key -> guidance message.
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording 2')
     bridge.emit({ audioEvent: { audioPcm: new Uint8Array(8000).fill(1) } })
     bridge.emit({ audioEvent: { audioPcm: new Uint8Array(8000).fill(1) } })
@@ -345,9 +349,11 @@ describe('CallAssistantController end-to-end with the real server', () => {
     bridge.audioControlResults = [false, true]
     const { controller } = makeController(server.base, { bridge })
     await controller.start()
-    await waitFor(() => bridge.listItems.length === 2, 4000, 'list')
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 (1건)'), 4000, 'list')
 
-    bridge.emit({ listEvent: { containerID: 1, currentSelectItemIndex: 0 } })
+    bridge.emit({ textEvent: { eventType: 2 } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
+    bridge.emit({ sysEvent: {} })
     await waitFor(() => bridge.audioControlCalls.length === 2, 2000, 'glasses -> phone fallback')
     expect(bridge.audioControlCalls[0]).toEqual({ isOpen: true, source: 'glasses' })
     expect(bridge.audioControlCalls[1]).toEqual({ isOpen: true, source: 'phone' })

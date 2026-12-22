@@ -101,7 +101,7 @@ async function bootstrap(): Promise<void> {
         })
       },
     })
-    await controller.start()
+    void controller.start()
   } else if (!isSettingsComplete(settings)) {
     view.setStatus({ server: 'unconfigured', serverDetail: '설정을 저장하면 연결 상태를 확인합니다.' })
   }
