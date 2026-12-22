@@ -1,10 +1,12 @@
-/** Shared types and parsers for the Call Assistant G2 app <-> server API. */
+/** Shared types and parsers for the Call Secretary G2 app <-> server API. */
 
 export const DEFAULT_SERVER_URL = 'https://call-assistant-g2-relay.onrender.com'
 
+// Fresh keys for the new app (com.leebyeongug.callsecretaryg2) so no stale
+// settings from the old Call Assistant G2 install are picked up.
 export const STORAGE_KEYS = {
-  serverUrl: 'callAssistantServerUrl',
-  accessKey: 'callAssistantAccessKey',
+  serverUrl: 'callSecretaryServerUrl',
+  accessKey: 'callSecretaryAccessKey',
 } as const
 
 export interface CallEvent {

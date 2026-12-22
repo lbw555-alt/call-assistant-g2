@@ -2,10 +2,8 @@ import {
   AudioInputSource,
   CreateStartUpPageContainer,
   EventSourceType,
-  ListContainerProperty,
-  ListItemContainerProperty,
   OsEventTypeList,
-  RebuildPageContainer,
+  StartUpPageCreateResult,
   TextContainerProperty,
   TextContainerUpgrade,
   type EvenAppBridge,
@@ -33,10 +31,6 @@ import type { StorageBackend } from '../lib/storage'
 
 export type Screen = 'loading' | 'setup' | 'list' | 'detail' | 'recording' | 'asking' | 'answer' | 'error'
 
-type PageSpec =
-  | { kind: 'text'; layoutKey: string; content: string }
-  | { kind: 'list'; layoutKey: string; items: string[]; title?: string }
-
 export interface ControllerStatusSnapshot {
   screen: Screen
   callsCount: number
@@ -57,7 +51,11 @@ const PAGE_SEPARATOR = '────────────────'
 // Even Hub SDK 0.0.16 limits: create/rebuild text containers accept at most
 // 1,000 characters; textContainerUpgrade accepts at most 2,000.
 const MAX_REBUILD_TEXT_CHARS = 1000
-const MAX_UPGRADE_TEXT_CHARS = 1990
+const MAX_UPGRADE_TEXT_CHARS = 2000
+// The Render free web service sleeps after 15 minutes and its first request can
+// take tens of seconds. Retry quietly in the background while the app is open
+// so the glasses recover on their own once the server wakes up.
+const RETRY_DELAY_MS = 8_000
 
 const DETAIL_FOOTER = '스크롤: 페이지 · 탭: 목록'
 const ANSWER_FOOTER = '탭: 목록 · 스크롤: 페이지'
@@ -99,6 +97,12 @@ function answerHeaderLabel(source: string): string {
   }
 }
 
+/**
+ * Glasses-side controller. The whole UI is a single full-screen
+ * TextContainerProperty (containerID 1, name 'main'): the startup page is
+ * created once with the first screen and every later screen is written with
+ * `textContainerUpgrade`, the same pattern the verified Kakao app uses.
+ */
 export class CallAssistantController {
   private readonly bridge: EvenAppBridge
   private readonly onStatus?: (snapshot: ControllerStatusSnapshot) => void
@@ -128,12 +132,15 @@ export class CallAssistantController {
   private unsubscribeHub: (() => void) | null = null
 
   private pageCreated = false
-  private lastLayoutKey: string | null = null
   private renderTimer: ReturnType<typeof setTimeout> | null = null
   private renderQueued = false
   private renderRequested = false
   private bridgeChain: Promise<unknown> = Promise.resolve()
   private eventChain: Promise<void> = Promise.resolve()
+  // Latest refresh wins: an older in-flight GET /calls (e.g. from before a
+  // settings save) is discarded instead of overwriting newer state.
+  private refreshSeq = 0
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(options: CallAssistantControllerOptions) {
     this.bridge = options.bridge
@@ -157,17 +164,25 @@ export class CallAssistantController {
       return
     }
 
+    // Create the startup page immediately with the loading text (the verified
+    // Kakao app does the same). Waiting for the network first leaves the
+    // glasses with no page container at all, which looks like an endless
+    // loading screen while the free Render server wakes up.
     this.screen = 'loading'
     this.emitStatus()
+    await this.renderNow()
     await this.refreshCalls()
   }
 
   async applySettings(next: Settings): Promise<void> {
     await this.cancelRecording(false)
+    this.refreshSeq += 1
+    this.clearRetryTimer()
     this.settings = next
     this.client = new CallAssistantClient(next.serverUrl, next.accessKey)
     this.calls = []
     this.currentCallId = null
+    this.listIndex = 1
     this.detailPages = []
     this.detailPageIndex = 0
     this.answerPages = []
@@ -177,18 +192,22 @@ export class CallAssistantController {
 
     if (!isSettingsComplete(next)) {
       this.screen = 'setup'
-      this.scheduleRender()
+      await this.renderNow()
       this.emitStatus()
       return
     }
     this.screen = 'loading'
-    this.scheduleRender()
+    await this.renderNow()
     this.emitStatus()
-    await this.refreshCalls()
+    // Fetch in the background so the phone's Save button is released at once;
+    // the glasses show the loading page until the calls arrive.
+    void this.refreshCalls()
   }
 
   stop(): void {
     this.started = false
+    this.refreshSeq += 1
+    this.clearRetryTimer()
     if (this.recording) {
       this.recording = null
       void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
@@ -218,6 +237,24 @@ export class CallAssistantController {
 
   // ------------------------------------------------------------------ data
 
+  private clearRetryTimer(): void {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer)
+      this.retryTimer = null
+    }
+  }
+
+  private scheduleRetry(): void {
+    if (!this.started || this.retryTimer) return
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      if (!this.started) return
+      if (this.screen === 'loading' || this.screen === 'error' || this.screen === 'list') {
+        void this.refreshCalls()
+      }
+    }, RETRY_DELAY_MS)
+  }
+
   private async refreshCalls(): Promise<void> {
     if (!isSettingsComplete(this.settings)) {
       this.screen = 'setup'
@@ -225,8 +262,11 @@ export class CallAssistantController {
       this.emitStatus()
       return
     }
+    this.clearRetryTimer()
+    const seq = ++this.refreshSeq
     try {
       const res = await this.client.getCalls()
+      if (seq !== this.refreshSeq || !this.started) return
       this.calls = sortCalls(res.calls)
       this.lastRefreshAt = Date.now()
       this.lastError = null
@@ -234,10 +274,12 @@ export class CallAssistantController {
       this.emitStatus()
       if (this.screen === 'list') await this.renderNow()
     } catch (err) {
+      if (seq !== this.refreshSeq || !this.started) return
       this.lastError = (err as Error)?.message ?? '통화 기록을 불러오지 못했습니다.'
       if (this.screen === 'loading') this.screen = 'error'
       this.emitStatus()
-      await this.renderNow()
+      await this.renderNow().catch(() => undefined)
+      this.scheduleRetry()
     }
   }
 
@@ -250,7 +292,7 @@ export class CallAssistantController {
     this.eventChain = this.eventChain
       .then(() => this.handleHubEvent(event))
       .catch((err) => {
-        console.error('[call-assistant] event handling error', err)
+        console.error('[call-secretary] event handling error', err)
       })
   }
 
@@ -539,6 +581,9 @@ export class CallAssistantController {
   }
 
   private cleanupOnExit(): void {
+    this.started = false
+    this.refreshSeq += 1
+    this.clearRetryTimer()
     if (this.recording) {
       this.recording = null
       void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
@@ -547,29 +592,22 @@ export class CallAssistantController {
 
   // ------------------------------------------------------------------ rendering
 
-  private computePageSpec(): PageSpec {
+  private computeScreenContent(): string {
     const call = this.getCurrentCall()
     switch (this.screen) {
       case 'setup':
-        return { kind: 'text', layoutKey: 'text', content: SETUP_TEXT }
+        return SETUP_TEXT
       case 'loading':
-        return { kind: 'text', layoutKey: 'text', content: LOADING_TEXT }
+        return LOADING_TEXT
       case 'error':
-        return {
-          kind: 'text',
-          layoutKey: 'text',
-          content: `${this.lastError ?? '오류가 발생했습니다.'}\n\n탭: 다시 불러오기 · 두 번 탭: 종료`,
-        }
+        return `${this.lastError ?? '오류가 발생했습니다.'}\n\n탭: 다시 불러오기 · 두 번 탭: 종료`
       case 'list': {
         if (this.calls.length === 0) {
-          return {
-            kind: 'text',
-            layoutKey: 'text',
-            content:
-              '저장된 통화 기록이 없습니다.\n\n' +
-              '통화가 동기화되면 여기에 표시됩니다.\n' +
-              '탭: 새로고침 · 두 번 탭: 종료',
-          }
+          return (
+            '저장된 통화 기록이 없습니다.\n\n' +
+            '통화가 동기화되면 여기에 표시됩니다.\n' +
+            '탭: 새로고침 · 두 번 탭: 종료'
+          )
         }
         const items = this.listItems()
         const idx = Math.min(items.length - 1, Math.max(0, this.listIndex))
@@ -581,28 +619,25 @@ export class CallAssistantController {
           const prefix = itemIdx === idx ? '▶ ' : '  '
           return `${prefix}${limitChars(item, 28)}`
         })
-        const content =
+        return (
           `통화 비서 (${this.calls.length}건) · 위아래: 이동 · 탭: 열기\n` +
           `${PAGE_SEPARATOR}\n` +
           `${visible.join('\n')}`
-        return { kind: 'text', layoutKey: 'text', content }
+        )
       }
       case 'detail': {
-        if (!call) {
-          return { kind: 'text', layoutKey: 'text', content: '통화를 찾을 수 없습니다.\n\n탭: 목록' }
-        }
+        if (!call) return '통화를 찾을 수 없습니다.\n\n탭: 목록'
         if (this.detailPages.length === 0) {
           this.detailPages = buildDetailPages(call)
         }
         const pageText = this.detailPages[this.detailPageIndex] ?? this.detailPages[0] ?? ''
         const header = formatDetailHeader(call, this.detailPageIndex, this.detailPages.length)
-        const content = `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${DETAIL_FOOTER}`
-        return { kind: 'text', layoutKey: 'text', content }
+        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${DETAIL_FOOTER}`
       }
       case 'recording':
-        return { kind: 'text', layoutKey: 'text', content: RECORDING_TEXT }
+        return RECORDING_TEXT
       case 'asking':
-        return { kind: 'text', layoutKey: 'text', content: ASKING_TEXT }
+        return ASKING_TEXT
       case 'answer': {
         if (this.answerPages.length === 0) {
           this.answerPages = this.buildAnswerPages()
@@ -610,106 +645,16 @@ export class CallAssistantController {
         const pageText = this.answerPages[this.answerPageIndex] ?? this.answerPages[0] ?? ''
         const pageLabel = this.answerPages.length > 1 ? ` · ${this.answerPageIndex + 1}/${this.answerPages.length}` : ''
         const header = limitChars(`${answerHeaderLabel(this.answerSource)}${pageLabel}`, MAX_DETAIL_HEADER_CHARS)
-        const content = `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${ANSWER_FOOTER}`
-        return { kind: 'text', layoutKey: 'text', content }
+        return `${header}\n${PAGE_SEPARATOR}\n${pageText}\n${PAGE_SEPARATOR}\n${ANSWER_FOOTER}`
       }
       default:
-        return { kind: 'text', layoutKey: 'text', content: '...' }
+        return '...'
     }
   }
 
-  private buildCreateContainer(spec: PageSpec): CreateStartUpPageContainer {
-    if (spec.kind === 'list') {
-      return new CreateStartUpPageContainer({
-        containerTotalNum: 2,
-        textObject: [
-          new TextContainerProperty({
-            xPosition: 0,
-            yPosition: 0,
-            width: 576,
-            height: 56,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 1,
-            containerName: 'list-title',
-            isEventCapture: 0,
-            zOrderIndex: 1,
-            content: limitChars(`통화 기록 (${this.calls.length}건)`, 28),
-          }),
-        ],
-        listObject: [
-          new ListContainerProperty({
-            xPosition: 0,
-            yPosition: 56,
-            width: 576,
-            height: 232,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 2,
-            containerName: 'list',
-            isEventCapture: 1,
-            zOrderIndex: 2,
-            itemContainer: new ListItemContainerProperty({
-              itemCount: spec.items.length,
-              itemWidth: 576,
-              isItemSelectBorderEn: 1,
-              itemName: spec.items,
-            }),
-          }),
-        ],
-      })
-    }
-    return new CreateStartUpPageContainer({
-      containerTotalNum: 1,
-      textObject: [this.mainTextContainer(spec.content)],
-    })
-  }
-
-  private buildRebuildContainer(spec: PageSpec): RebuildPageContainer {
-    if (spec.kind === 'list') {
-      return new RebuildPageContainer({
-        containerTotalNum: 2,
-        textObject: [
-          new TextContainerProperty({
-            xPosition: 0,
-            yPosition: 0,
-            width: 576,
-            height: 56,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 1,
-            containerName: 'list-title',
-            isEventCapture: 0,
-            zOrderIndex: 1,
-            content: limitChars(`통화 기록 (${this.calls.length}건)`, 28),
-          }),
-        ],
-        listObject: [
-          new ListContainerProperty({
-            xPosition: 0,
-            yPosition: 56,
-            width: 576,
-            height: 232,
-            borderWidth: 0,
-            paddingLength: 4,
-            containerID: 2,
-            containerName: 'list',
-            isEventCapture: 1,
-            zOrderIndex: 2,
-            itemContainer: new ListItemContainerProperty({
-              itemCount: spec.items.length,
-              itemWidth: 576,
-              isItemSelectBorderEn: 1,
-              itemName: spec.items,
-            }),
-          }),
-        ],
-      })
-    }
-    return new RebuildPageContainer({
-      containerTotalNum: 1,
-      textObject: [this.mainTextContainer(spec.content)],
-    })
+  private buildCreateContainer(content: string): CreateStartUpPageContainer {
+    const text = this.mainTextContainer(content)
+    return new CreateStartUpPageContainer({ containerTotalNum: 1, textObject: [text] })
   }
 
   private mainTextContainer(content: string): TextContainerProperty {
@@ -752,7 +697,7 @@ export class CallAssistantController {
     if (this.renderTimer) return
     this.renderTimer = setTimeout(() => {
       this.renderTimer = null
-      void this.renderNow().catch((err) => console.error('[call-assistant] render error', err))
+      void this.renderNow().catch((err) => console.error('[call-secretary] render error', err))
     }, 60)
   }
 
@@ -773,34 +718,24 @@ export class CallAssistantController {
   }
 
   private async renderOnce(): Promise<void> {
-    const spec = this.computePageSpec()
+    const content = this.computeScreenContent()
     await this.serialize(async () => {
       if (!this.pageCreated) {
-        await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
+        const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(content))
+        if (result !== StartUpPageCreateResult.success) {
+          // Leave pageCreated false so the next render tries creating it again.
+          console.error('[call-secretary] createStartUpPageContainer failed', result)
+          return
+        }
         this.pageCreated = true
-        this.lastLayoutKey = spec.layoutKey
-        return
-      }
-      if (spec.kind === 'list') {
-        const ok = await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
-        if (!ok) {
-          await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
-        }
-        this.lastLayoutKey = spec.layoutKey
-        return
-      }
-      if (this.lastLayoutKey !== spec.layoutKey) {
-        const ok = await this.bridge.rebuildPageContainer(this.buildRebuildContainer(spec))
-        if (!ok) {
-          await this.bridge.createStartUpPageContainer(this.buildCreateContainer(spec))
-        }
-        this.lastLayoutKey = spec.layoutKey
-        if (spec.content.length > MAX_REBUILD_TEXT_CHARS) {
-          await this.upgradeMainText(spec.content)
+        // createStartUpPageContainer accepts at most 1,000 characters, so longer
+        // text is finished in place with a 2,000-char upgrade.
+        if (content.length > MAX_REBUILD_TEXT_CHARS) {
+          await this.upgradeMainText(content)
         }
         return
       }
-      await this.upgradeMainText(spec.content)
+      await this.upgradeMainText(content)
     })
   }
 }

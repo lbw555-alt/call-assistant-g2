@@ -42,7 +42,7 @@ async function bootstrap(): Promise<void> {
     try {
       bridge = await withTimeout(waitForEvenAppBridge(), 5000)
     } catch (err) {
-      console.warn('[call-assistant] Even app bridge not ready', err)
+      console.warn('[call-secretary] Even app bridge not ready', err)
     }
   }
   const preview = bridge === null
@@ -101,7 +101,10 @@ async function bootstrap(): Promise<void> {
         })
       },
     })
-    void controller.start()
+    // Keep the phone settings UI responsive: the controller renders its
+    // loading screen and fetches calls on its own. Log any rejection so a
+    // bridge failure never disappears as an unhandled promise rejection.
+    void controller.start().catch((err) => console.error('[call-secretary] controller start error', err))
   } else if (!isSettingsComplete(settings)) {
     view.setStatus({ server: 'unconfigured', serverDetail: '설정을 저장하면 연결 상태를 확인합니다.' })
   }

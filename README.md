@@ -1,9 +1,11 @@
-# 🎧 Call Assistant G2 (이븐리얼리티 G2 통화 비서)
+# 🎧 Call Secretary G2 (이븐리얼리티 G2 통화 비서)
 
 이븐리얼리티 G2 안경으로 **통화 기록(전사·요약·약속/할 일)을 읽고, 통화 기록에 대해 말로 질문**할 수 있게 하는 프로젝트입니다.
 
+> 2026-12-23: 기존 `Call Assistant G2`(`com.leebyeongug.callassistantg2`) 안경 앱이 계속 먹통·무한로딩으로 꼬여, 안경 앱을 **`Call Secretary G2`(`com.leebyeongug.callsecretaryg2`) v0.1.0**으로 처음부터 다시 만들어 재출시했습니다. 서버·processor·자동 요약 예약은 그대로 `call-assistant-g2-relay.onrender.com`을 씁니다.
+
 - Google Drive `CallRecordings` 폴더의 통화 오디오 → Gemini(`gemini-2.5-flash`)로 한국어 화자 구분 전사·요약·약속/일정 추출 → 서버에 저장
-- 안경 앱: 최근 통화 목록 → 상세(핵심 요약 · 약속/할 일 · 화자 구분 전사, 페이지 넘김) → `🎤 음성 질문하기`(안경 마이크 녹음 → 서버 `/ask-audio` → 질문·답변 표시)
+- 안경 앱: 최근 통화 목록 → 상세(핵심 요약 · 약속/할 일 · 화자 구분 전사, 페이지 넘김) → `[음성 질문하기]`(안경 마이크 녹음 → 서버 `/ask-audio` → 질문·답변 표시)
 - 폰 설정 화면: 서버 주소·액세스 키 저장, 연결 테스트, 최근 통화 요약 미리보기, 텍스트/음성 질문 테스트
 
 ## 폴더 구조
@@ -21,14 +23,14 @@ projects/call-assistant-g2/
 │   ├── src/audio.js              ← PCM→WAV 래핑, base64 디코딩, MIME 판별
 │   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server)
 │   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
-├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callassistantg2)
-│   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Assistant G2)
+├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callsecretaryg2)
+│   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Secretary G2)
 │   ├── index.html, src/main.ts, src/styles.css
 │   ├── src/lib/                  ← protocol(파서·검증), format(목록/상세 페이지), audio(PCM→WAV), api, storage
 │   ├── src/phone/                ← settings.ts(폰 설정 화면), voice-recorder.ts(폰 마이크 녹음)
 │   ├── src/glasses/controller.ts ← 안경 화면·입력·녹음·질문 (목록/상세/녹음/답변)
 │   ├── src/**/*.test.ts          ← vitest 단위·e2e 테스트
-│   └── call-assistant-g2.ehpk    ← 패키징 결과물 (downloads/call-assistant-g2-v0.1.0.ehpk 로도 복사)
+│   └── call-secretary-g2.ehpk    ← 패키징 결과물 (downloads/call-secretary-g2-v0.1.0.ehpk)
 └── processor/
     ├── process_calls.py          ← Drive CallRecordings → Gemini 전사·요약 → 서버 동기화
     └── test_process_calls.py     ← python3 -m unittest 단위 테스트
@@ -55,15 +57,16 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 
 ## 안경 앱 (`even-g2-app/`)
 
-- **매니페스트**: `package_id` `com.leebyeongug.callassistantg2`, `name` `Call Assistant G2`, `version` `0.1.0`, `min_sdk_version` `0.0.16`, `min_app_version` `2.5.0`. 권한: `network`(whitelist `https://call-assistant-g2-relay.onrender.com`, `https://*.onrender.com`), `g2-microphone`, `phone-microphone`.
+- **매니페스트**: `package_id` `com.leebyeongug.callsecretaryg2`, `name` `Call Secretary G2`, `version` `0.1.0`, `min_sdk_version` `0.0.16`, `min_app_version` `2.5.0`. 권한: `network`(whitelist `https://call-assistant-g2-relay.onrender.com`, `https://*.onrender.com`), `g2-microphone`.
 - **폰 설정 화면** (`index.html` + `src/phone/settings.ts`):
   - 서버 주소·액세스 키를 저장합니다(Even 앱 WebView에서는 브리지 저장소, 브라우저 미리보기에서는 `localStorage`).
   - **저장** → `GET /health` + `GET /calls`로 연결을 확인하고 최근 통화 5건(날짜·제목 `[약속]` 배지·요약·참석자·약속)을 미리 보여줍니다. **연결 테스트**/**요약 새로고침** 버튼으로 다시 확인합니다.
   - **질문 테스트**: 텍스트 질문 → `POST /ask`, `🎤 음성 질문 (폰 마이크)` → 브리지 `audioControl(true, AudioInputSource.Phone)`(브라우저 미리보기에서는 `getUserMedia` + `MediaRecorder` WebM)로 녹음해 `POST /ask-audio` → 질문·답변·출처 표시.
 - **안경 화면** (`src/glasses/controller.ts`):
-  - **목록**: 맨 위 `🎤 음성 질문하기`, 그 아래 최근 통화(`MM/DD HH:mm · 제목 [약속]`, 최대 20건). 통화가 없으면 안내 텍스트(탭: 새로고침).
+  - **화면 구조**: 전체 화면 `TextContainerProperty` 1개(`containerID` 1, `main`)만 씁니다. 앱이 열리면 먼저 `createStartUpPageContainer`로 '불러오는 중' 화면을 만들고, 이후 화면은 모두 `textContainerUpgrade`로 바꿉니다(검증된 카톡 앱과 같은 방식). 서버가 잠들어 첫 요청이 실패하면 오류 화면을 보여 주고 8초마다 백그라운드 재시도합니다.
+  - **목록**: 맨 위 `[음성 질문하기]`, 그 아래 최근 통화(`MM/DD HH:mm · 제목 [약속]`, 최대 20건, 커서 기준 6개씩 표시). 통화가 없으면 안내 텍스트(탭: 새로고침).
   - **상세**: 헤더(날짜 · 제목 · `n/N`) / `[핵심 요약]` / `[약속 · 할 일]` / `[전사]`(화자 구분). 각 페이지 본문 ≤ 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자, SDK TextContainer 제한). 스크롤(위/아래)로 페이지 넘김, **탭 또는 두 번 탭 → 목록 복귀**.
-  - **음성 질문**: 목록에서 `🎤 음성 질문하기`를 선택하면 안경 마이크(`AudioInputSource.Glasses`)로 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). 링 길게 누르기(시작)/떼기(끝)도 지원. **탭 → 목록 복귀**.
+  - **음성 질문**: 목록에서 `[음성 질문하기]`를 선택하면 안경 마이크(`AudioInputSource.Glasses`)로 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). 링 길게 누르기(시작)/떼기(끝)도 지원. **탭 → 목록 복귀**.
   - 설정이 없으면 설정 안내 화면, 서버에 연결하지 못하면 오류 화면(탭: 다시 불러오기)을 표시합니다.
 
 ## processor (`processor/process_calls.py`)
@@ -106,9 +109,9 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 | 항목 | 결과 |
 |---|---|
 | 서버 테스트 (`cd server && npm test`, node:test) | **35개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`(JSON base64 WAV / 원시 PCM / WebM, 키 없음 안내, Gemini 실패 처리)·404/405/413/CORS·재시작 후 유지 |
-| 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **38개 전체 통과** (5개 파일) — 프로토콜 파서/설정 검증 8, 포맷/페이지네이션 13, 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 7(목록·상세·페이지 넘김·음성 질문→`/ask-audio`→답변·짧은 녹음·폰 마이크 폴백·미연결 오류 화면) |
+| 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **39개 전체 통과** (5개 파일) — 프로토콜 파서/설정 검증 8, 포맷/페이지네이션 13, 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 8(목록·상세·페이지 넘김·음성 질문→`/ask-audio`→답변·짧은 녹음·폰 마이크 폴백·응답 전 로딩 화면 먼저 그리기·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`) |
-| `.ehpk` 패키징 (`npm run pack`) | **성공** — `even-g2-app/call-assistant-g2.ehpk` (50,026 bytes), `downloads/call-assistant-g2-v0.1.0.ehpk`에 복사 |
+| `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.0.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.0.ehpk` (50,285 bytes) |
 | processor 단위 테스트 (`cd processor && python3 -m unittest`) | **17개 전체 통과** — gog JSON 파싱·검색 명령·다운로드·파일 필터·프롬프트·Gemini inline/Files API 목 모킹·정규화·sync·전체 흐름·신규 없음·파일 오류 계속 |
 | processor 실제 실행(Drive 조회, 키 없이 `--limit 0`) | **성공** — `CallRecordings` 폴더 현재 파일 0개, `{"ok": true, "processed": [], "calls_total": 0}` |
 
@@ -130,13 +133,13 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 2. 업로드:
    ```bash
    cd even-g2-app
-   npx evenhub create call-assistant-g2.ehpk --name "Call Assistant G2" --tagline "통화 요약·전사 읽기, 음성 질문"
+   npx evenhub create call-secretary-g2.ehpk --name "Call Secretary G2" --tagline "통화 요약·전사 읽기, 음성 질문"
    npx evenhub testers add <본인 이메일>
    npx evenhub promote 0.1.0 --to beta
    ```
    (아이콘은 생략 시 임시 아이콘이 들어가며, 정식 제출 시 24×24 PNG — 불투명 `#F4F4F4` 2×2 블록 규칙 — 를 `--icon icon.png`로 지정합니다.)
 3. Even 앱 → Me → Beta tester → 설치 → 앱 실행 → 휴대폰 설정 화면에서 서버 주소·액세스 키 입력 → **저장** → **연결 테스트**로 통화 수 확인.
-4. 안경에서 앱 실행 → 목록 → 통화 선택(상세) / `🎤 음성 질문하기`(질문 녹음 → 탭 → 답변).
+4. 안경에서 앱 실행 → 목록 → 통화 선택(상세) / `[음성 질문하기]`(질문 녹음 → 탭 → 답변).
 
 ## 사용 시 알아둘 점 / 한계
 
@@ -144,6 +147,6 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 - **`GEMINI_API_KEY`가 없을 때**: `/ask`는 키워드 검색 폴백으로 답하고, `/ask-audio`는 "GEMINI_API_KEY가 필요합니다" 안내를 반환합니다.
 - **`ACCESS_KEY`가 없을 때**: 서버는 인증을 끄고 모든 요청을 허용합니다(로컬 개발 전용).
 - **안경 마이크 녹음**: `audioControl(true, AudioInputSource.Glasses)`는 `createStartUpPageContainer` 성공 후에만 동작합니다. 실패하면 앱이 자동으로 `AudioInputSource.Phone`으로 폴백합니다. 녹음은 최대 30초, 0.2초 미만은 "너무 짧습니다"로 안내합니다.
-- **`🎤` 문자**: G2 펌웨어 폰트에 컬러 이모지가 없을 수 있어 목록 첫 항목의 `🎤`는 기기에 따라 다르게 보일 수 있습니다(항목 텍스트 자체는 `🎤 음성 질문하기`).
+- **설정 저장소**: 새 앱은 `callSecretaryServerUrl`/`callSecretaryAccessKey` 키에 저장하므로 이전 `Call Assistant G2`의 설정과 섞이지 않습니다. 처음 설치 후 폰 설정 화면에서 서버 주소(`https://call-assistant-g2-relay.onrender.com`)와 액세스 키(`call-assistant-g2`)를 다시 한 번 저장해야 합니다.
 - **G2 TextContainer 한도**: 페이지 본문 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자)로 맞췄고, 이를 넘는 전사는 여러 페이지로 나눠 스크롤로 넘깁니다.
 - **Drive 폴더**: `CallRecordings`(`1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb`, lbw555@gmail.com) — 2026-12-22 생성, 현재 오디오 파일 0개.

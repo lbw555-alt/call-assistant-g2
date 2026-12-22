@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { createRequire } from 'node:module'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -363,6 +365,33 @@ describe('CallAssistantController end-to-end with the real server', () => {
     bridge.emit({ sysEvent: { eventType: 3 } })
     await waitFor(() => controller.getStatus().screen === 'list', 2000, 'cancel back to list')
     expect(bridge.audioControlCalls[bridge.audioControlCalls.length - 1].isOpen).toBe(false)
+  })
+
+  it('draws the loading page before the calls request finishes so the glasses never sit without a page', async () => {
+    // A server that accepts the connection but never answers, like the free
+    // Render instance while it is waking up.
+    const pending: http.ServerResponse[] = []
+    const slow = http.createServer((_req, res) => {
+      pending.push(res)
+    })
+    await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve))
+    const { port } = slow.address() as AddressInfo
+    cleanups.push(async () => {
+      for (const res of pending) res.destroy()
+      slow.closeAllConnections()
+      await new Promise<void>((resolve) => slow.close(() => resolve()))
+    })
+
+    const { bridge, controller } = makeController(`http://127.0.0.1:${port}`)
+    void controller.start()
+
+    await waitFor(
+      () => controller.getStatus().screen === 'loading' && bridge.content.includes('통화 기록을 불러오는 중'),
+      2000,
+      'loading page created before the call response',
+    )
+    expect(bridge.page).not.toBeNull()
+    expect(bridge.content).toContain('서버 연결을 확인하고 있습니다.')
   })
 
   it('shows an error screen when the server is unreachable and retries on tap', async () => {
