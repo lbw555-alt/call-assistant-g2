@@ -14,7 +14,7 @@
 const crypto = require('node:crypto');
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
 const MAX_CONTEXT_CHARS = 12_000;
 const MAX_ANSWER_CHARS = 1200;
 

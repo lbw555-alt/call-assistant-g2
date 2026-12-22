@@ -6,7 +6,7 @@ const port = Number.parseInt(process.env.PORT ?? '8787', 10) || 8787;
 const accessKey = (process.env.ACCESS_KEY ?? '').trim();
 const geminiApiKey = (process.env.GEMINI_API_KEY ?? '').trim();
 const dbPath = (process.env.DB_PATH ?? '/tmp/calls-db.json').trim() || '/tmp/calls-db.json';
-const model = (process.env.GEMINI_MODEL ?? 'gemini-2.5-flash').trim() || 'gemini-2.5-flash';
+const model = (process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite').trim() || 'gemini-3.5-flash-lite';
 
 if (!accessKey) {
   console.warn('[call-assistant-g2] ACCESS_KEY is not set — /calls, /ask and /ask-audio are OPEN (local development only).');

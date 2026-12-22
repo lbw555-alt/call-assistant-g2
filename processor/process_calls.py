@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable
 
 DRIVE_FOLDER_ID = "1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb"
 GOOGLE_ACCOUNT = "lbw555@gmail.com"
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 INLINE_LIMIT_BYTES = 14 * 1024 * 1024  # Gemini inline_data request limit is ~20 MB
 AUDIO_EXTENSIONS = {
@@ -150,6 +150,11 @@ def list_drive_files(
     payload = envelope.get("data", envelope)
     if isinstance(payload, dict) and isinstance(payload.get("raw"), str) and "files" not in payload:
         payload = parse_gog_json(payload["raw"])
+    if isinstance(payload, dict) and payload.get("saved_to") and not isinstance(payload.get("files"), list):
+        saved_path = workspace_root() / str(payload["saved_to"])
+        if saved_path.exists():
+            saved_env = parse_gog_json(saved_path.read_text(encoding="utf-8"))
+            payload = saved_env.get("data", saved_env)
     files = payload.get("files") if isinstance(payload, dict) else None
     return [f for f in (files or []) if isinstance(f, dict)]
 
@@ -180,7 +185,7 @@ def select_new_files(files: Iterable[dict], processed_ids: set[str]) -> list[dic
     def sort_key(f: dict) -> str:
         return str(f.get("createdTime") or f.get("modifiedTime") or "")
 
-    new_files.sort(key=sort_key)
+    new_files.sort(key=sort_key, reverse=True)
     return new_files
 
 
