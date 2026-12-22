@@ -1025,7 +1025,9 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
             save_json_atomic(calls_path, disk_calls)
             calls = disk_calls
             processed_ids = disk_ids
-            result["processed"].append({"id": call["id"], "fileName": call["fileName"], "title": call["title"]})
+            result["processed"].append(
+                {"id": call["id"], "fileName": call["fileName"], "title": call["title"], "recordedAt": call.get("recordedAt")}
+            )
             result["new_events"].extend(event_candidates(call))
         except Exception as exc:  # noqa: BLE001 - one bad file must not stop the batch
             result["ok"] = False
