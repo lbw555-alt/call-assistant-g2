@@ -1,0 +1,21 @@
+# Use this file when the repository root is the `server/` folder itself
+# (i.e. only server/ was pushed as its own GitHub repo and the Blueprint path
+# is `render.yaml`). When the whole call-assistant-g2 project is pushed,
+# Render picks up ../render.yaml instead.
+services:
+  - type: web
+    name: call-assistant-g2-relay
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ACCESS_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PORT
+        value: "10000"

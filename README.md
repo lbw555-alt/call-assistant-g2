@@ -1,0 +1,149 @@
+# 🎧 Call Assistant G2 (이븐리얼리티 G2 통화 비서)
+
+이븐리얼리티 G2 안경으로 **통화 기록(전사·요약·약속/할 일)을 읽고, 통화 기록에 대해 말로 질문**할 수 있게 하는 프로젝트입니다.
+
+- Google Drive `CallRecordings` 폴더의 통화 오디오 → Gemini(`gemini-2.5-flash`)로 한국어 화자 구분 전사·요약·약속/일정 추출 → 서버에 저장
+- 안경 앱: 최근 통화 목록 → 상세(핵심 요약 · 약속/할 일 · 화자 구분 전사, 페이지 넘김) → `🎤 음성 질문하기`(안경 마이크 녹음 → 서버 `/ask-audio` → 질문·답변 표시)
+- 폰 설정 화면: 서버 주소·액세스 키 저장, 연결 테스트, 최근 통화 요약 미리보기, 텍스트/음성 질문 테스트
+
+## 폴더 구조
+
+```
+projects/call-assistant-g2/
+├── README.md                     ← 이 문서
+├── render.yaml                   ← Render Blueprint (저장소 루트 기준, rootDir: server)
+├── .gitignore
+├── server/                       ← 통화 기록 서버 (Node.js 내장 http/fetch, 의존성 0)
+│   ├── src/index.js              ← 진입점 (PORT/ACCESS_KEY/GEMINI_API_KEY/DB_PATH)
+│   ├── src/app.js                ← HTTP 라우팅·인증·/calls·/calls/sync·/ask·/ask-audio
+│   ├── src/store.js              ← 통화 레코드 정규화 + /tmp/calls-db.json 영속화 + idempotent upsert
+│   ├── src/ask.js                ← Gemini 질의 + 키워드 검색 폴백
+│   ├── src/audio.js              ← PCM→WAV 래핑, base64 디코딩, MIME 판별
+│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server)
+│   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
+├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callassistantg2)
+│   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Assistant G2)
+│   ├── index.html, src/main.ts, src/styles.css
+│   ├── src/lib/                  ← protocol(파서·검증), format(목록/상세 페이지), audio(PCM→WAV), api, storage
+│   ├── src/phone/                ← settings.ts(폰 설정 화면), voice-recorder.ts(폰 마이크 녹음)
+│   ├── src/glasses/controller.ts ← 안경 화면·입력·녹음·질문 (목록/상세/녹음/답변)
+│   ├── src/**/*.test.ts          ← vitest 단위·e2e 테스트
+│   └── call-assistant-g2.ehpk    ← 패키징 결과물 (downloads/call-assistant-g2-v0.1.0.ehpk 로도 복사)
+└── processor/
+    ├── process_calls.py          ← Drive CallRecordings → Gemini 전사·요약 → 서버 동기화
+    └── test_process_calls.py     ← python3 -m unittest 단위 테스트
+```
+
+## 서버 API (`server/`)
+
+Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`는 공개입니다.
+
+| 메서드·경로 | 요청 | 응답 |
+|---|---|---|
+| `GET /health` | — | `{ "ok": true, "callsCount": 1, "updatedAt": 1766390400000 }` |
+| `GET /calls` | 헤더 인증 | `{ "ok": true, "callsCount": 1, "updatedAt": …, "calls": [CallRecord…] }` |
+| `POST /calls/sync` | 통화 배열 / `{ "calls": [...] }` / `{ "call": {...} }` / 통화 객체 하나 | `{ "ok": true, "upserted": 1, "rejected": 0, "callsCount": 1, "updatedAt": … }` |
+| `POST /ask` | `{ "question": "항공편은 언제 출발해?" }` | `{ "ok": true, "question": …, "answer": …, "source": "gemini" \| "fallback", "usedCalls": [...] }` |
+| `POST /ask-audio` | JSON `{ "audioBase64": "...", "mimeType": "audio/wav" }` 또는 바이너리 본문(`Content-Type: audio/wav \| audio/webm \| audio/pcm; rate=16000`) | `{ "ok": true, "question": "받아쓴 질문", "answer": "답변", "source": "gemini" \| "unavailable" \| "error" }` |
+
+**CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
+
+- **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.
+- **`POST /ask`**: `GEMINI_API_KEY`가 있으면 저장된 통화 기록 컨텍스트(최신 통화부터 최대 12,000자)와 함께 `gemini-2.5-flash`에 질문합니다. 키가 없거나 Gemini 호출이 실패하면 제목·참석자·요약·할 일·약속·전사에서 질문 키워드를 찾아(한국어 조사 제거) 관련 통화를 요약하는 폴백 답변을 반환합니다.
+- **`POST /ask-audio`**: 오디오를 `inline_data`로 Gemini에 보내 (1) 질문 받아쓰기와 (2) 통화 기록 기반 답변을 JSON으로 받습니다. 원시 PCM(16 kHz s16le mono)은 서버가 44바이트 WAV 헤더를 붙여 보냅니다. `GEMINI_API_KEY`가 없으면 `source: "unavailable"`과 안내 메시지를 반환합니다.
+- 최대 본문: JSON 4 MB, 오디오 15 MB. CORS 허용(`Access-Control-Allow-Origin: *`, 헤더 `Content-Type, x-access-key, Authorization`).
+
+## 안경 앱 (`even-g2-app/`)
+
+- **매니페스트**: `package_id` `com.leebyeongug.callassistantg2`, `name` `Call Assistant G2`, `version` `0.1.0`, `min_sdk_version` `0.0.16`, `min_app_version` `2.5.0`. 권한: `network`(whitelist `https://call-assistant-g2-relay.onrender.com`, `https://*.onrender.com`), `g2-microphone`, `phone-microphone`.
+- **폰 설정 화면** (`index.html` + `src/phone/settings.ts`):
+  - 서버 주소·액세스 키를 저장합니다(Even 앱 WebView에서는 브리지 저장소, 브라우저 미리보기에서는 `localStorage`).
+  - **저장** → `GET /health` + `GET /calls`로 연결을 확인하고 최근 통화 5건(날짜·제목 `[약속]` 배지·요약·참석자·약속)을 미리 보여줍니다. **연결 테스트**/**요약 새로고침** 버튼으로 다시 확인합니다.
+  - **질문 테스트**: 텍스트 질문 → `POST /ask`, `🎤 음성 질문 (폰 마이크)` → 브리지 `audioControl(true, AudioInputSource.Phone)`(브라우저 미리보기에서는 `getUserMedia` + `MediaRecorder` WebM)로 녹음해 `POST /ask-audio` → 질문·답변·출처 표시.
+- **안경 화면** (`src/glasses/controller.ts`):
+  - **목록**: 맨 위 `🎤 음성 질문하기`, 그 아래 최근 통화(`MM/DD HH:mm · 제목 [약속]`, 최대 20건). 통화가 없으면 안내 텍스트(탭: 새로고침).
+  - **상세**: 헤더(날짜 · 제목 · `n/N`) / `[핵심 요약]` / `[약속 · 할 일]` / `[전사]`(화자 구분). 각 페이지 본문 ≤ 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자, SDK TextContainer 제한). 스크롤(위/아래)로 페이지 넘김, **탭 또는 두 번 탭 → 목록 복귀**.
+  - **음성 질문**: 목록에서 `🎤 음성 질문하기`를 선택하면 안경 마이크(`AudioInputSource.Glasses`)로 녹음 시작 → 열 수 없으면 폰 마이크(`AudioInputSource.Phone`)로 폴백. **탭: 질문 끝내기**(빈손 2번 탭 취소, 최대 30초 자동 종료) → PCM을 WAV로 감싸 `POST /ask-audio` → 답변 화면(`질문: …`, 답변, 출처는 헤더에 `답변 · 키워드 검색`/`안내` 등으로 표시). 링 길게 누르기(시작)/떼기(끝)도 지원. **탭 → 목록 복귀**.
+  - 설정이 없으면 설정 안내 화면, 서버에 연결하지 못하면 오류 화면(탭: 다시 불러오기)을 표시합니다.
+
+## processor (`processor/process_calls.py`)
+
+환경변수: `GEMINI_API_KEY`(필수), `CALL_SERVER_URL`(선택), `CALL_ACCESS_KEY`(서버 `ACCESS_KEY`), `CALL_DATA_DIR`(기본 `<workspace>/data/call-assistant`), `CALL_FORCE_INLINE=1`(항상 inline base64 사용).
+
+실행 예 (vault의 `GEMINI_API_KEY` 비밀값을 명령줄에서 이름으로 읽어 주입):
+
+```bash
+GEMINI_API_KEY="$GEMINI_API_KEY" \
+CALL_SERVER_URL=https://call-assistant-g2-relay.onrender.com \
+CALL_ACCESS_KEY=<Render ACCESS_KEY> \
+python3 projects/call-assistant-g2/processor/process_calls.py
+```
+
+동작 순서:
+
+1. `gog drive --account lbw555@gmail.com search "'1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb' in parents and trashed = false" --raw-query --max 200`로 `CallRecordings` 폴더를 조회합니다.
+2. `data/call-assistant/processed_ids.json`에 없는 신규 오디오 파일(확장자·`audio/*` MIME 기준)만 고릅니다.
+3. `gog drive --account lbw555@gmail.com download <id> --out data/call-assistant/audio/<id>_<파일명> --overwrite`로 받습니다.
+4. Gemini `gemini-2.5-flash`에 보냅니다 — 14 MB 이하는 `inline_data`, 그보다 크면 Files API(리줌 가능 업로드 → ACTIVE 대기 → `file_data` → 삭제). 프롬프트가 JSON 하나만 출력하도록 요구합니다: `title`, `participants`, `summary`, `actionItems`, `events`(`{title,date,time,location}`), `transcript`(`{speaker,text}`).
+5. 결과를 정규화해 `data/call-assistant/calls.json`에 누적(같은 id는 대체)하고 `processed_ids.json`을 갱신합니다. 받은 오디오 임시 파일은 처리 후 삭제합니다.
+6. `CALL_SERVER_URL`이 있으면 `calls.json` 전체를 `POST /calls/sync`로 보냅니다(신규 파일이 없어도 매 실행마다 → 서버 재시작 복구).
+7. stdout에 결과 JSON을 출력합니다:
+   ```json
+   {
+     "ok": true,
+     "processed": [{ "id": "…", "fileName": "…", "title": "…" }],
+     "skipped": 0,
+     "new_events": [{ "callId": "…", "fileName": "…", "callTitle": "…", "title": "…", "date": "…", "time": "…", "location": "…" }],
+     "errors": [],
+     "calls_total": 1,
+     "synced": true
+   }
+   ```
+   `new_events`를 보고 백곰이 사용자에게 캘린더 등록 여부를 확인합니다. 실패한 파일은 `errors`에 담고 다음 파일을 계속 처리합니다.
+
+## 검증 결과 (이 작업 환경에서 실제 실행)
+
+| 항목 | 결과 |
+|---|---|
+| 서버 테스트 (`cd server && npm test`, node:test) | **35개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`(JSON base64 WAV / 원시 PCM / WebM, 키 없음 안내, Gemini 실패 처리)·404/405/413/CORS·재시작 후 유지 |
+| 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **38개 전체 통과** (5개 파일) — 프로토콜 파서/설정 검증 8, 포맷/페이지네이션 13, 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 7(목록·상세·페이지 넘김·음성 질문→`/ask-audio`→답변·짧은 녹음·폰 마이크 폴백·미연결 오류 화면) |
+| 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`) |
+| `.ehpk` 패키징 (`npm run pack`) | **성공** — `even-g2-app/call-assistant-g2.ehpk` (50,016 bytes), `downloads/call-assistant-g2-v0.1.0.ehpk`에 복사 |
+| processor 단위 테스트 (`cd processor && python3 -m unittest`) | **17개 전체 통과** — gog JSON 파싱·검색 명령·다운로드·파일 필터·프롬프트·Gemini inline/Files API 목 모킹·정규화·sync·전체 흐름·신규 없음·파일 오류 계속 |
+| processor 실제 실행(Drive 조회, 키 없이 `--limit 0`) | **성공** — `CallRecordings` 폴더 현재 파일 0개, `{"ok": true, "processed": [], "calls_total": 0}` |
+
+> 실제 통화 오디오로 Gemini 전사·요약을 돌리는 것과 G2 실기 테스트(마이크·목록·스크롤)는 이 환경에 오디오 파일·G2 기기가 없어 미실행입니다. `CallRecordings`에 통화를 올린 뒤 processor를 실행하면 됩니다.
+
+## 다음 단계 (Render 배포 · Even Hub 업로드)
+
+### 1) Render 배포
+
+1. 저장소 https://github.com/lbw555-alt/call-assistant-g2 를 기준으로 Render → **New → Blueprint** → 저장소 선택 → Blueprint path `render.yaml` → **Apply**.
+2. 환경변수 `ACCESS_KEY`(12자 이상 권장)와 `GEMINI_API_KEY`(vault의 Gemini 키)를 입력합니다. Render가 `PORT=10000`을 자동 주입합니다.
+3. 배포 후 `https://call-assistant-g2-relay.onrender.com/health`가 `{"ok":true,"callsCount":0,"updatedAt":0}`을 반환하는지 확인합니다.
+4. 서비스 이름을 다르게 정했다면 `even-g2-app/app.json`의 `permissions[0].whitelist`와 `src/lib/protocol.ts`의 `DEFAULT_SERVER_URL`을 실제 주소로 바꾸고 `npm run pack`으로 다시 패키징합니다.
+5. Render 무료 플랜은 15분 무요청 시 슬립합니다(첫 요청이 수십 초 걸릴 수 있음). 재시작으로 `/tmp/calls-db.json`이 비면 processor를 한 번 실행해 `/calls/sync`로 전체 목록을 다시 올립니다.
+
+### 2) Even Hub 앱 업로드 (브라우저 대신 CLI, 로그인 필요)
+
+1. 대화형 터미널에서 Even Realities 계정 로그인: `npx evenhub login` (비밀번호 입력이 필요해 에이전트가 대신 못 함 — 사용자가 직접).
+2. 업로드:
+   ```bash
+   cd even-g2-app
+   npx evenhub create call-assistant-g2.ehpk --name "Call Assistant G2" --tagline "통화 요약·전사 읽기, 음성 질문"
+   npx evenhub testers add <본인 이메일>
+   npx evenhub promote 0.1.0 --to beta
+   ```
+   (아이콘은 생략 시 임시 아이콘이 들어가며, 정식 제출 시 24×24 PNG — 불투명 `#F4F4F4` 2×2 블록 규칙 — 를 `--icon icon.png`로 지정합니다.)
+3. Even 앱 → Me → Beta tester → 설치 → 앱 실행 → 휴대폰 설정 화면에서 서버 주소·액세스 키 입력 → **저장** → **연결 테스트**로 통화 수 확인.
+4. 안경에서 앱 실행 → 목록 → 통화 선택(상세) / `🎤 음성 질문하기`(질문 녹음 → 탭 → 답변).
+
+## 사용 시 알아둘 점 / 한계
+
+- **서버 저장소**: Render 무료 컨테이너의 `/tmp/calls-db.json`은 컨테이너가 재시작/재배포되면 사라집니다. processor가 실행될 때마다 전 목록을 다시 밀어 넣어 복구하지만, 오디오 원본은 Drive에 남아 있습니다.
+- **`GEMINI_API_KEY`가 없을 때**: `/ask`는 키워드 검색 폴백으로 답하고, `/ask-audio`는 "GEMINI_API_KEY가 필요합니다" 안내를 반환합니다.
+- **`ACCESS_KEY`가 없을 때**: 서버는 인증을 끄고 모든 요청을 허용합니다(로컬 개발 전용).
+- **안경 마이크 녹음**: `audioControl(true, AudioInputSource.Glasses)`는 `createStartUpPageContainer` 성공 후에만 동작합니다. 실패하면 앱이 자동으로 `AudioInputSource.Phone`으로 폴백합니다. 녹음은 최대 30초, 0.2초 미만은 "너무 짧습니다"로 안내합니다.
+- **`🎤` 문자**: G2 펌웨어 폰트에 컬러 이모지가 없을 수 있어 목록 첫 항목의 `🎤`는 기기에 따라 다르게 보일 수 있습니다(항목 텍스트 자체는 `🎤 음성 질문하기`).
+- **G2 TextContainer 한도**: 페이지 본문 1,870자(헤더·구분선·푸터 포함 ≤ 2,000자)로 맞췄고, 이를 넘는 전사는 여러 페이지로 나눠 스크롤로 넘깁니다.
+- **Drive 폴더**: `CallRecordings`(`1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb`, lbw555@gmail.com) — 2026-12-22 생성, 현재 오디오 파일 0개.

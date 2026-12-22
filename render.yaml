@@ -1,0 +1,21 @@
+# Render Blueprint — deploy the Call Assistant G2 server on Render's free plan.
+# In Render: New → Blueprint → pick the GitHub repo → Render finds this file.
+# Set ACCESS_KEY and GEMINI_API_KEY when prompted (both are sync: false secrets).
+services:
+  - type: web
+    name: call-assistant-g2-relay
+    runtime: docker
+    plan: free
+    region: singapore
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ACCESS_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PORT
+        value: "10000"

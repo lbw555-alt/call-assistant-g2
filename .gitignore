@@ -1,0 +1,23 @@
+# Node
+node_modules/
+dist/
+*.log
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Packaged app
+*.ehpk
+
+# Runtime data (processor state, downloaded audio)
+data/
+downloads/
+
+# OS
+.DS_Store
+Thumbs.db

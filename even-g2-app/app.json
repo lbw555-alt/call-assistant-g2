@@ -1,0 +1,28 @@
+{
+  "package_id": "com.leebyeongug.callassistantg2",
+  "edition": "202601",
+  "name": "Call Assistant G2",
+  "version": "0.1.0",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "통화 기록 서버에서 전사·요약을 읽고 질문(텍스트·음성)을 보냅니다.",
+      "whitelist": [
+        "https://call-assistant-g2-relay.onrender.com",
+        "https://*.onrender.com"
+      ]
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "안경 마이크로 통화 기록에 대한 음성 질문을 녹음합니다."
+    },
+    {
+      "name": "phone-microphone",
+      "desc": "안경 마이크를 쓸 수 없을 때 휴대폰 마이크로 음성 질문을 녹음합니다."
+    }
+  ],
+  "supported_languages": ["ko"]
+}

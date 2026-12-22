@@ -1,0 +1,16 @@
+{
+  "name": "call-assistant-g2-relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Call Assistant G2 server: stores call transcripts/summaries and answers text/voice questions about them (Gemini with keyword fallback).",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {}
+}
