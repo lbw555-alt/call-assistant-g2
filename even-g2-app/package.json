@@ -1,7 +1,7 @@
 {
   "name": "call-assistant-g2-app",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Call Assistant for Even Realities G2: read call summaries/transcripts and ask questions by voice",
   "type": "module",
   "scripts": {
