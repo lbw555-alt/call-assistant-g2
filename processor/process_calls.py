@@ -33,6 +33,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,10 @@ from typing import Any, Callable, Iterable
 DRIVE_FOLDER_ID = "1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb"
 GOOGLE_ACCOUNT = "lbw555@gmail.com"
 GEMINI_MODEL = "gemini-3.5-flash-lite"
+# Free-tier daily quota is per model; when one model's daily limit is exhausted
+# the next model in this list is tried for the rest of the file.
+GEMINI_FALLBACK_MODELS = ["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"]
+MAX_FAILED_ATTEMPTS = 2
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com"
 INLINE_LIMIT_BYTES = 14 * 1024 * 1024  # Gemini inline_data request limit is ~20 MB
 AUDIO_EXTENSIONS = {
@@ -315,6 +320,52 @@ def save_processed_ids(path: Path, ids: set[str]) -> None:
     save_json_atomic(path, {"ids": sorted(ids), "updatedAt": iso_now()})
 
 
+def load_failed_records(path: Path) -> dict:
+    data = load_json(path, {"files": {}})
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        return {"files": {}}
+    return data
+
+
+def failed_ids_for_skip(path: Path) -> set[str]:
+    data = load_failed_records(path)
+    return {
+        fid
+        for fid, rec in data["files"].items()
+        if isinstance(rec, dict) and int(rec.get("attempts") or 0) >= MAX_FAILED_ATTEMPTS
+    }
+
+
+def record_failed_extraction(path: Path, file_meta: dict, reason: str = "empty_extraction") -> int:
+    """Count an empty/RECITATION extraction attempt; returns the new attempt count."""
+    data = load_failed_records(path)
+    files = data["files"]
+    fid = str(file_meta.get("id") or "")
+    if not fid:
+        return 0
+    prev = files.get(fid) if isinstance(files.get(fid), dict) else {}
+    attempts = int(prev.get("attempts") or 0) + 1
+    files[fid] = {
+        **prev,
+        "id": fid,
+        "name": str(file_meta.get("name") or prev.get("name") or ""),
+        "size": _file_size(file_meta),
+        "modifiedTime": str(file_meta.get("modifiedTime") or file_meta.get("createdTime") or prev.get("modifiedTime") or ""),
+        "reason": reason,
+        "attempts": attempts,
+        "lastAttemptAt": iso_now(),
+    }
+    save_json_atomic(path, {"files": files, "updatedAt": iso_now()})
+    return attempts
+
+
+def clear_failed_record(path: Path, file_id: str) -> None:
+    data = load_failed_records(path)
+    if file_id in data["files"]:
+        del data["files"][file_id]
+        save_json_atomic(path, {"files": data["files"], "updatedAt": iso_now()})
+
+
 def load_skipped_oversized(path: Path) -> dict:
     data = load_json(path, {"ids": [], "files": []})
     if not isinstance(data, dict):
@@ -572,6 +623,40 @@ def delete_gemini_file(
         pass
 
 
+def _is_daily_quota_error(exc: Exception) -> bool:
+    """True when a Gemini 429 is the per-day free-tier quota (not per-minute RPM)."""
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            body = exc.read().decode("utf-8", "ignore")
+        except Exception:  # noqa: BLE001
+            body = str(exc)
+    else:
+        body = str(exc)
+    return "per day limit exceeded" in body
+
+
+def extract_with_model_fallback(
+    api_key: str,
+    audio_path: Path,
+    file_meta: dict,
+    models: list[str] | None = None,
+    **kwargs: Any,
+) -> tuple[dict, str]:
+    """Run extract_from_audio, moving to the next model when a daily quota is gone."""
+    model_list = list(models) if models else [GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]
+    last_exc: Exception | None = None
+    for idx, model in enumerate(model_list):
+        try:
+            return extract_from_audio(api_key, audio_path, file_meta, model=model, **kwargs), model
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if idx < len(model_list) - 1 and _is_daily_quota_error(exc):
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
 def extract_from_audio(
     api_key: str,
     audio_path: Path,
@@ -774,18 +859,24 @@ def sync_to_server(
     timeout: int = 60,
     max_chunk_bytes: int = 2 * 1024 * 1024,
     max_chunk_items: int = 500,
+    replace: bool = False,
 ) -> dict:
     """Push calls to POST /calls/sync in size-bounded chunks (idempotent upsert).
 
     3,000+ call records exceed the server's JSON body limit in one request, so
-    the list is split into chunks that each stay well under it.
+    the list is split into chunks that each stay well under it. With
+    ``replace=True`` the first chunk tells the server to drop calls that are
+    not in this list (the server mirrors the local store exactly).
     """
     url = server_url.rstrip("/") + "/calls/sync"
     chunks = _chunk_calls(calls, max_chunk_bytes, max_chunk_items) or [[]]
     last: dict = {}
     total_upserted = 0
-    for chunk in chunks:
-        body = json.dumps({"calls": chunk}, ensure_ascii=False).encode("utf-8")
+    for index, chunk in enumerate(chunks):
+        payload: dict[str, Any] = {"calls": chunk}
+        if replace and index == 0:
+            payload["replace"] = True
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             url,
             data=body,
@@ -828,6 +919,7 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
         "errors": [],
         "calls_total": 0,
         "synced": False,
+        "empty_skipped": 0,
     }
 
     if not api_key:
@@ -838,9 +930,12 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
     calls_path = data_dir / "calls.json"
     processed_path = data_dir / "processed_ids.json"
     oversized_path = data_dir / "skipped_oversized.json"
+    failed_path = data_dir / "failed_records.json"
     calls = load_calls(calls_path)
     processed_ids = load_processed_ids(processed_path)
     skipped_ids = skipped_oversized_ids(oversized_path)
+    failed_skip_ids = failed_ids_for_skip(failed_path)
+    models = [m.strip() for m in str(env.get("CALL_GEMINI_MODELS", "")).split(",") if m.strip()] or None
 
     try:
         files = list_drive_files(DRIVE_FOLDER_ID, GOOGLE_ACCOUNT)
@@ -851,7 +946,7 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
         return result
 
     audio_files = [f for f in files if isinstance(f, dict) and is_audio_file(f)]
-    new_files = select_new_files(files, processed_ids, skipped_ids)
+    new_files = select_new_files(files, processed_ids, skipped_ids | failed_skip_ids)
 
     # Files over the runtime's 64 MiB download cap are skipped and recorded once.
     oversized_entries = []
@@ -902,13 +997,24 @@ def run(env: dict | None = None, *, limit: int | None = None) -> dict:
                     skipped_ids.add(file_id)
                 raise
             try:
-                raw = extract_from_audio(api_key, out_path, file_meta)
+                raw, _model = extract_with_model_fallback(api_key, out_path, file_meta, models=models)
             finally:
                 try:
                     out_path.unlink()
                 except OSError:
                     pass
+            if not str(raw.get("summary") or "").strip() and not (raw.get("transcript") or []):
+                # Empty Gemini response (typically finishReason RECITATION on long
+                # audio): keep no empty record; retry on a later run (skipped after
+                # MAX_FAILED_ATTEMPTS so it does not block the queue).
+                attempts = record_failed_extraction(failed_path, file_meta)
+                result["empty_skipped"] += 1
+                result["skipped"] += 1
+                if attempts >= MAX_FAILED_ATTEMPTS:
+                    failed_skip_ids.add(file_id)
+                continue
             call = normalize_extraction(raw, file_meta)
+            clear_failed_record(failed_path, file_id)
             # Merge onto what is on disk right now so a concurrent batch or the
             # 30-minute scheduled run never loses records.
             disk_calls = load_calls(calls_path)

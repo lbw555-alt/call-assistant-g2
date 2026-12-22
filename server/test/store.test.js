@@ -101,6 +101,21 @@ test('list: newest recordedAt first', () => {
   assert.deepEqual(store.list().map((c) => c.id), ['new', 'mid', 'old']);
 });
 
+test('replaceMany: mirror exactly and report removed count', () => {
+  const store = new CallStore({ dbPath: '', now: () => 7 });
+  store.upsertMany([
+    { ...SAMPLE, id: 'a' },
+    { ...SAMPLE, id: 'b' },
+    { ...SAMPLE, id: 'c' },
+  ]);
+  const res = store.replaceMany([{ ...SAMPLE, id: 'b', title: '남은 통화' }, { ...SAMPLE, id: 'd' }]);
+  assert.equal(res.replaced, true);
+  assert.equal(res.callsCount, 2);
+  assert.equal(res.removed, 2);
+  assert.deepEqual(store.list().map((c) => c.id).sort(), ['b', 'd']);
+  assert.equal(store.get('b').title, '남은 통화');
+});
+
 test('persistence: a new store instance reads the saved db back', () => {
   const dbPath = tmpDb();
   const first = new CallStore({ dbPath, now: () => 5_000 });

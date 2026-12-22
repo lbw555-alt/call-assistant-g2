@@ -341,7 +341,9 @@ function createApp(options = {}) {
           return;
         }
         const parsed = parseJsonBuffer(await readBody(req, MAX_SYNC_BYTES));
-        const result = store.upsertMany(parsed);
+        const isReplace =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.replace === true && Array.isArray(parsed.calls);
+        const result = isReplace ? store.replaceMany(parsed.calls) : store.upsertMany(parsed);
         if (result.upserted === 0 && result.rejected > 0) {
           sendJson(res, 400, { ok: false, error: 'invalid_calls' });
           return;

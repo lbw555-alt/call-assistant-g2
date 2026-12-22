@@ -244,6 +244,41 @@ class CallStore {
     this.save();
     return { upserted: accepted.length, callsCount: this.calls.size, updatedAt: this.updatedAt, rejected: items.length - accepted.length };
   }
+
+  /**
+   * Replace the whole store with the given list (used for a full mirror sync so
+   * records removed locally — e.g. empty RECITATION results — disappear here too).
+   */
+  replaceMany(input) {
+    this.load();
+    const items = Array.isArray(input) ? input : [];
+    const next = new Map();
+    let rejected = 0;
+    for (const item of items) {
+      const call = normalizeCall(item);
+      if (call) next.set(call.id, call);
+      else rejected += 1;
+    }
+    let removed = 0;
+    for (const id of this.calls.keys()) {
+      if (!next.has(id)) removed += 1;
+    }
+    this.calls = next;
+    if (this.calls.size > MAX_CALLS) {
+      const ordered = this.list();
+      for (const old of ordered.slice(MAX_CALLS)) this.calls.delete(old.id);
+    }
+    this.updatedAt = this.now();
+    this.save();
+    return {
+      upserted: this.calls.size,
+      removed,
+      callsCount: this.calls.size,
+      updatedAt: this.updatedAt,
+      rejected,
+      replaced: true,
+    };
+  }
 }
 
 module.exports = {

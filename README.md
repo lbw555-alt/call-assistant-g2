@@ -45,7 +45,7 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 |---|---|---|
 | `GET /health` | — | `{ "ok": true, "callsCount": 1, "updatedAt": 1766390400000 }` |
 | `GET /calls` | 헤더 인증, 선택 `?offset=0&limit=200` | `{ "ok": true, "callsCount": 1, "updatedAt": …, "calls": [CallRecord…] }` — `limit`/`offset`을 주면 최신순 페이지 슬라이스와 `total`, `offset`, `limit`, `hasMore`를 함께 반환 |
-| `POST /calls/sync` | 통화 배열 / `{ "calls": [...] }` / `{ "call": {...} }` / 통화 객체 하나 | `{ "ok": true, "upserted": 1, "rejected": 0, "callsCount": 1, "updatedAt": … }` |
+| `POST /calls/sync` | 통화 배열 / `{ "calls": [...] }` / `{ "call": {...} }` / 통화 객체 하나. `{ "replace": true, "calls": [...] }`이면 목록에 없는 기존 기록을 삭제하고 정확히 일치시킴 | `{ "ok": true, "upserted": 1, "rejected": 0, "callsCount": 1, "updatedAt": … }` (`replace`면 `removed`, `replaced` 포함) |
 | `POST /ask` | `{ "question": "항공편은 언제 출발해?" }` | `{ "ok": true, "question": …, "answer": …, "source": "gemini" \| "fallback", "usedCalls": [...] }` |
 | `POST /ask-audio` | JSON `{ "audioBase64": "...", "mimeType": "audio/wav" }` 또는 바이너리 본문(`Content-Type: audio/wav \| audio/webm \| audio/pcm; rate=16000`) | `{ "ok": true, "question": "받아쓴 질문", "answer": "답변", "source": "gemini" \| "unavailable" \| "error" }` |
 
@@ -88,7 +88,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 동작 순서:
 
 1. `gog drive --account lbw555@gmail.com search "'1QQSIgYQJ_e8x-NEWKSHZM0wgi4h779yb' in parents and trashed = false" --raw-query --max 200`으로 `CallRecordings` 폴더를 조회하고, `nextPageToken`을 따라가며 **전체 페이지**를 모읍니다(최신순 유지, 3,000건 이상).
-2. `data/call-assistant/processed_ids.json`에 없는 신규 오디오 파일(확장자·`audio/*` MIME 기준)만 최신순으로 고릅니다. 크기가 64 MiB를 넘어 내려받을 수 없는 파일(런타임 다운로드 응답 한도)은 건너뛰고 `data/call-assistant/skipped_oversized.json`에 id·이름·크기·사유를 기록해 다음 실행에서 다시 시도하지 않습니다.
+2. `data/call-assistant/processed_ids.json`에 없는 신규 오디오 파일(확장자·`audio/*` MIME 기준)만 최신순으로 고릅니다. 크기가 64 MiB를 넘어 내려받을 수 없는 파일(런타임 다운로드 응답 한도)은 건너뛰고 `data/call-assistant/skipped_oversized.json`에 id·이름·크기·사유를 기록해 다음 실행에서 다시 시도하지 않습니다. Gemini가 빈 응답을 돌려준 파일(`finishReason RECITATION` 등)은 빈 기록을 저장하지 않고 `data/call-assistant/failed_records.json`에 시도 횟수를 기록하며, 2회 실패한 파일은 대기열에서 제외합니다. 한 모델의 무료 일일 한도가 끝나면 다음 모델로 넘어갑니다(`GEMINI_FALLBACK_MODELS`, `CALL_GEMINI_MODELS` 환경변수로 덮어쓰기).
 3. `gog drive --account lbw555@gmail.com download <id> --out data/call-assistant/audio/<id>_<파일명> --overwrite`로 받습니다.
 4. Gemini `gemini-2.5-flash`에 보냅니다 — 14 MB 이하는 `inline_data`, 그보다 크면 Files API(리줌 가능 업로드 → ACTIVE 대기 → `file_data` → 삭제). 프롬프트가 JSON 하나만 출력하도록 요구합니다: `title`, `participants`, `summary`, `actionItems`, `events`(`{title,date,time,location}`), `transcript`(`{speaker,text}`).
 5. 결과를 정규화해 `data/call-assistant/calls.json`에 누적(같은 id는 대체)하고 `processed_ids.json`을 갱신합니다. 받은 오디오 임시 파일은 처리 후 삭제합니다.

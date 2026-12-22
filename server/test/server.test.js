@@ -233,6 +233,32 @@ test('POST /calls/sync accepts payloads larger than 4 MB (full-list resync)', as
   }
 });
 
+test('POST /calls/sync with replace:true mirrors the list and drops missing calls', async () => {
+  const srv = await startApp();
+  try {
+    await api(srv.base, 'POST', '/calls/sync', { headers: AUTH, body: [CALL_1, CALL_2] });
+    const res = await api(srv.base, 'POST', '/calls/sync', {
+      headers: AUTH,
+      body: { replace: true, calls: [{ ...CALL_1, title: '수정된 통화' }] },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.replaced, true);
+    assert.equal(res.json.callsCount, 1);
+    assert.equal(res.json.removed, 1);
+
+    const list = await api(srv.base, 'GET', '/calls', { headers: AUTH });
+    assert.deepEqual(list.json.calls.map((c) => c.id), ['drive-file-1']);
+    assert.equal(list.json.calls[0].title, '수정된 통화');
+
+    // Plain sync stays additive.
+    await api(srv.base, 'POST', '/calls/sync', { headers: AUTH, body: [CALL_2] });
+    const after = await api(srv.base, 'GET', '/health');
+    assert.equal(after.json.callsCount, 2);
+  } finally {
+    await srv.close();
+  }
+});
+
 test('POST /calls/sync rejects bodies that contain no call at all', async () => {
   const srv = await startApp();
   try {

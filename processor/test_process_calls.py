@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -239,6 +241,38 @@ class GeminiTests(unittest.TestCase):
             self.assertIn("files/abc", calls[-1][1])
 
 
+class ModelFallbackTests(unittest.TestCase):
+    def test_extract_with_model_fallback_switches_on_daily_quota_only(self):
+        tried = []
+
+        def fake_extract(api_key, audio_path, file_meta, **kwargs):
+            tried.append(kwargs.get("model"))
+            if kwargs.get("model") == pc.GEMINI_MODEL:
+                err = urllib.error.HTTPError(
+                    "https://x", 429, "Too Many Requests", None,
+                    io.BytesIO(b'{"error":{"message":"Quota exceeded ... description: Generate content requests per day limit exceeded on Free Tier."}}'),
+                )
+                raise err
+            return SAMPLE_EXTRACTION
+
+        with mock.patch.object(pc, "extract_from_audio", side_effect=fake_extract):
+            raw, model = pc.extract_with_model_fallback("k", Path("x.m4a"), SAMPLE_FILE)
+        self.assertEqual(raw["title"], "최강훈 과장 통화")
+        self.assertEqual(model, pc.GEMINI_FALLBACK_MODELS[0])
+        self.assertEqual(tried, [pc.GEMINI_MODEL, pc.GEMINI_FALLBACK_MODELS[0]])
+
+    def test_extract_with_model_fallback_does_not_switch_on_rpm_429(self):
+        def fake_extract(api_key, audio_path, file_meta, **kwargs):
+            raise urllib.error.HTTPError(
+                "https://x", 429, "Too Many Requests", None,
+                io.BytesIO(b'{"error":{"message":"Generate content requests per minute limit exceeded"}}'),
+            )
+
+        with mock.patch.object(pc, "extract_from_audio", side_effect=fake_extract):
+            with self.assertRaises(urllib.error.HTTPError):
+                pc.extract_with_model_fallback("k", Path("x.m4a"), SAMPLE_FILE)
+
+
 class NormalizationTests(unittest.TestCase):
     def test_normalize_extraction_builds_call_record(self):
         call = pc.normalize_extraction(SAMPLE_EXTRACTION, SAMPLE_FILE)
@@ -335,6 +369,21 @@ class SyncTests(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["upserted"], 5)
         self.assertEqual(res["chunks"], len(bodies))
+
+    def test_sync_to_server_replace_flag_on_first_chunk_only(self):
+        bodies = []
+
+        def fake_opener(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8"))
+            bodies.append(body)
+            return FakeResponse({"ok": True, "upserted": len(body["calls"])})
+
+        calls = [{"id": f"c-{i}", "fileName": f"{i}.m4a", "summary": "x" * 100} for i in range(4)]
+        res = pc.sync_to_server("https://x", "k", calls, opener=fake_opener, max_chunk_bytes=250, replace=True)
+        self.assertGreaterEqual(len(bodies), 2)
+        self.assertTrue(bodies[0].get("replace"))
+        self.assertNotIn("replace", bodies[1])
+        self.assertTrue(res["ok"])
 
     def test_sync_to_server_raises_when_a_chunk_fails(self):
         def fake_opener(req, timeout=60):
@@ -461,6 +510,44 @@ class RunFlowTests(unittest.TestCase):
             saved = json.loads((data_dir / "calls.json").read_text(encoding="utf-8"))
             self.assertEqual({c["id"] for c in saved}, {"other", "file-1"})
             self.assertEqual(result["calls_total"], 2)
+
+    def test_run_skips_empty_extraction_and_excludes_after_two_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            source = {**SAMPLE_FILE, "id": "src", "name": "src.m4a", "size": "1000"}
+
+            def fake_download(file_meta, out_path, **kwargs):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"RIFF")
+                return out_path
+
+            env = {"GEMINI_API_KEY": "k", "CALL_DATA_DIR": str(data_dir)}
+            with mock.patch.object(pc, "list_drive_files", return_value=[source]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_with_model_fallback", return_value=({}, "m")):
+                first = pc.run(env=env)
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(first["processed"], [])
+            self.assertEqual(first["empty_skipped"], 1)
+            self.assertEqual(pc.load_calls(data_dir / "calls.json"), [])
+            failed = pc.load_failed_records(data_dir / "failed_records.json")["files"]
+            self.assertEqual(failed["src"]["attempts"], 1)
+
+            with mock.patch.object(pc, "list_drive_files", return_value=[source]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_with_model_fallback", return_value=({}, "m")):
+                second = pc.run(env=env)
+            self.assertEqual(second["empty_skipped"], 1)
+            failed = pc.load_failed_records(data_dir / "failed_records.json")["files"]
+            self.assertEqual(failed["src"]["attempts"], 2)
+
+            # Third run: the id is skipped without calling Gemini again.
+            with mock.patch.object(pc, "list_drive_files", return_value=[source]), \
+                 mock.patch.object(pc, "download_file", side_effect=fake_download), \
+                 mock.patch.object(pc, "extract_with_model_fallback", side_effect=AssertionError("should not be called")):
+                third = pc.run(env=env)
+            self.assertEqual(third["empty_skipped"], 0)
+            self.assertEqual(third["processed"], [])
 
     def test_run_requires_gemini_key(self):
         result = pc.run(env={"CALL_DATA_DIR": "/tmp/does-not-matter"})
