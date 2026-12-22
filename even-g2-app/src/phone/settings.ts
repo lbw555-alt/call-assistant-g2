@@ -263,17 +263,19 @@ export class SettingsView {
     this.busy = true
     const button = this.root.querySelector<HTMLButtonElement>('#btn-save')
     if (button) button.disabled = true
+    let saved = false
     try {
       await this.onSave(values)
       this.savedSettings = values
       this.setSaveMessage('저장했습니다. 안경에 연결을 시작합니다.', false)
-      await this.handleConnectionTest()
+      saved = true
     } catch (err) {
       this.setSaveMessage(`저장 실패: ${(err as Error).message}`, true)
     } finally {
       this.busy = false
       if (button) button.disabled = false
     }
+    if (saved) await this.handleConnectionTest()
   }
 
   private async handleConnectionTest(): Promise<void> {
