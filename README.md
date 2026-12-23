@@ -27,7 +27,8 @@ projects/call-assistant-g2/
 │   ├── src/nh-default-portfolio.json ← 기본 포트폴리오 (재시작 시 폴백)
 │   ├── src/cal-routes.js         ← Calendar Tasks G2 라우터 (`/cal/*`만 처리, 나머지는 호스트로 넘김)
 │   ├── src/cal-store.js          ← Calendar Tasks G2 이벤트·할 일·4분면·액션 큐 저장 (/tmp/cal-db.json)
-│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio/cal-mount)
+│   ├── src/g2-control-routes.js  ← G2 Control MacroDroid 웹훅 중계 라우터 (`/g2-control/*`, /tmp/g2-control.json)
+│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio/cal-mount/g2-control)
 │   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
 ├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callsecretaryg2)
 │   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Secretary G2)
@@ -60,6 +61,16 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 **CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
 
 **Calendar Tasks G2 (`/cal/*`, `projects/calendar-tasks-g2/server/src`에서 병합)**: 같은 `ACCESS_KEY`로 인증하며 `/tmp/cal-db.json`(`CAL_DB_PATH`로 변경 가능)에 저장합니다. `GET /cal/state`(이벤트·활성 할 일·4분면 카운트), `POST /cal/state/sync`(`{ replace: true, events, tasks }` 미러 교체), `POST /cal/tasks/action`(`{ id, action: complete|move|delete, quadrant? }`), `GET /cal/actions?status=pending|applied|failed|all`, `POST /cal/actions/ack`. 자세한 형식은 `projects/calendar-tasks-g2/README.md` 참고.
+
+**G2 Control (`/g2-control/*`, G2-Hub MacroDroid 웹훅 중계)**: 같은 `ACCESS_KEY`로 인증하며 `/tmp/g2-control.json`(`G2_CONTROL_DB_PATH`로 변경 가능)에 저장합니다.
+
+| 경로 | 요청 | 응답 |
+| --- | --- | --- |
+| `GET /g2-control/config` | 헤더 인증 | `{ ok: true, webhookConfigured, config: { webhookUrl, bright, auto, height, dist, memo, updatedAt, lastTrigger } }` (기본값 `bright 50, auto false, height 6, dist mid, memo ""`) |
+| `POST /g2-control/config` | 헤더 인증, 부분 `{ webhookUrl?, bright?, auto?, height?, dist?, memo? }` | 저장된 전체 `config`. `webhookUrl`은 `https://trigger.macrodroid.com/…`만 허용(`400 invalid_webhook_url`), `bright` 0~100, `height` 0~12 정수, `dist` `near|mid|far` |
+| `POST /g2-control/trigger` | 헤더 인증, `{ cmd, value?, ... }`. `cmd`: `display` · `bright` · `auto` · `height` · `dist` · `show_notif` · `clear_glass` · `memo` | 저장된 MacroDroid 웹훅으로 GET 요청 전달 후 `{ ok: true, forwarded: true, cmd, summary, params, config, triggeredAt }`. 웹훅 미설정이면 `400 webhook_not_configured` + 안내 메시지, 전달 실패면 `502 webhook_failed` |
+
+MacroDroid 웹훅 파라미터는 기존 G2-Hub 웹(`lbw555-alt/G2-Hub docs/index.html`) 규격과 같습니다: `action=display&brightness=<0-100>&height=<0-12>&distance=<near|mid|far>&auto=<0|1>`, `action=show_notifications`, `action=clear_notifications`, `action=memo&memo=<문구>`(대시보드 메모, 매크로에 분기가 있을 때 동작). 밝기 프리셋을 고르면 `auto`는 0으로 꺼집니다. 무료 Render가 재시작되어 `/tmp/g2-control.json`이 비어도, 폰의 G2 Control 앱이 로컬에 저장해 둔 웹훅 URL을 `POST /g2-control/config`로 다시 올려 자동 복구합니다.
 
 - **최대 보관 건수**: 서버는 통화 기록을 5,000건까지 보관합니다(`store.js` `MAX_CALLS = 5000`, 넘으면 오래된 것부터 삭제). `POST /calls/sync` 본문 한도는 16 MB이고, processor는 3,000건 이상도 2 MB 이하 청크로 나눠 보냅니다.
 - **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.

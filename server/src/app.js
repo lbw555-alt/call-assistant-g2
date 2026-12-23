@@ -17,6 +17,8 @@
  *   /cal/*             auth    Calendar Tasks G2 routes mounted from ./cal-routes.js
  *                              (GET /cal/state, POST /cal/state/sync, POST /cal/tasks/action,
  *                               GET /cal/actions, POST /cal/actions/ack)
+ *   /g2-control/*      auth    G2 Control MacroDroid webhook relay mounted from ./g2-control-routes.js
+ *                              (GET/POST /g2-control/config, POST /g2-control/trigger)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -43,6 +45,7 @@ const {
 } = require('./quotes');
 const { createPortfolioStore } = require('./nh-portfolio');
 const { createCalRoutes } = require('./cal-routes');
+const { createG2ControlRoutes } = require('./g2-control-routes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -167,6 +170,21 @@ function createApp(options = {}) {
     dbPath: options.calDbPath === undefined ? process.env.CAL_DB_PATH || '/tmp/cal-db.json' : options.calDbPath,
     now,
   });
+
+  // G2 Control routes (`/g2-control/*`) — MacroDroid webhook relay for the G2
+  // Control glasses app. Config persists to /tmp/g2-control.json; after a free
+  // Render restart the phone app re-pushes its locally saved webhook URL.
+  const g2ControlRoutes =
+    options.g2ControlRoutes ||
+    createG2ControlRoutes({
+      accessKey,
+      dbPath:
+        options.g2ControlDbPath === undefined
+          ? process.env.G2_CONTROL_DB_PATH || '/tmp/g2-control.json'
+          : options.g2ControlDbPath,
+      now,
+      fetchImpl: options.g2ControlFetchImpl || fetch,
+    });
 
   function fxFromQuote(quote) {
     if (!quote) return null;
@@ -330,6 +348,9 @@ function createApp(options = {}) {
 
     // Calendar Tasks G2 (`/cal/*`) — handles its own paths, returns false otherwise.
     if (await calRoutes.handle(req, res)) return;
+
+    // G2 Control (`/g2-control/*`) — handles its own paths, returns false otherwise.
+    if (await g2ControlRoutes.handle(req, res)) return;
 
     if (path === '/health') {
       if (req.method !== 'GET') {
@@ -524,7 +545,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store, portfolioStore, calRoutes };
+  return { server, store, portfolioStore, calRoutes, g2ControlRoutes };
 }
 
 module.exports = {
