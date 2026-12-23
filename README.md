@@ -22,7 +22,10 @@ projects/call-assistant-g2/
 │   ├── src/store.js              ← 통화 레코드 정규화 + /tmp/calls-db.json 영속화 + idempotent upsert
 │   ├── src/ask.js                ← Gemini 질의 + 키워드 검색 폴백
 │   ├── src/audio.js              ← PCM→WAV 래핑, base64 디코딩, MIME 판별
-│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server)
+│   ├── src/quotes.js             ← G2 NH 주식 시세(Yahoo chart API, 2분 메모리 캐시) + /nh/quotes
+│   ├── src/nh-portfolio.js       ← G2 NH 주식 보유 종목 검증·저장 (/nh/portfolio, /tmp/nh-portfolio.json)
+│   ├── src/nh-default-portfolio.json ← 기본 포트폴리오 (재시작 시 폴백)
+│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio)
 │   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
 ├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callsecretaryg2)
 │   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Secretary G2)
@@ -39,7 +42,7 @@ projects/call-assistant-g2/
 
 ## 서버 API (`server/`)
 
-Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`와 `/nh/quotes`는 공개입니다.
+Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`, `/nh/quotes`와 `GET /nh/portfolio`는 공개입니다.
 
 | 메서드·경로 | 요청 | 응답 |
 |---|---|---|
@@ -49,11 +52,14 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 | `POST /ask` | `{ "question": "항공편은 언제 출발해?" }` | `{ "ok": true, "question": …, "answer": …, "source": "gemini" \| "fallback", "usedCalls": [...] }` |
 | `POST /ask-audio` | JSON `{ "audioBase64": "...", "mimeType": "audio/wav" }` 또는 바이너리 본문(`Content-Type: audio/wav \| audio/webm \| audio/pcm; rate=16000`) | `{ "ok": true, "question": "받아쓴 질문", "answer": "답변", "source": "gemini" \| "unavailable" \| "error" }` |
 | `GET /nh/quotes` | **공개(인증 없음)**, `?symbols=SPY,005930.KS,KRW=X` (최대 40종목) | `{ "ok": true, "service": "nh-stock-g2-quotes", "version": "0.1.0", "asOf": …, "quotes": { SYMBOL: { symbol, price, prevClose, change, changePercent, currency, name, marketTime, stale? } }, "missing": [...], "stale": [...], "fx": { symbol: "KRW=X", rate, prevClose, change, changePercent, marketTime, stale } }` — G2 NH 주식 안경 앱용 Yahoo Finance 시세(2분 메모리 캐시, 실패 시 30분 stale 폴백). 잘못된 티커는 `400 invalid_symbol`, 없으면 `400 symbols_required` |
+| `GET /nh/portfolio` | **공개(인증 없음)** | `{ "ok": true, "updatedAt": "2026-12-24T00:29:00+09:00", "portfolio": { version, updatedAt, source?, accounts: [{ id, name, currency, cash?, note?, holdings: [{ symbol, name, qty, avgPrice, note? }] }] } }` — G2 NH 주식 안경 앱이 서버의 보유 종목을 받아감. `/tmp/nh-portfolio.json`(기본 `/tmp`)에 저장된 값 → 없으면 `src/nh-default-portfolio.json` 기본값 |
+| `POST /nh/portfolio` (`PUT` 가능) | 헤더 인증(`x-access-key`), `{ "portfolio": { … } }` | 검증(앱의 `validatePortfolio`와 동일 규칙) 후 메모리 + `/tmp/nh-portfolio.json`에 저장하고 `{ "ok": true, "updatedAt": <ISO>, "portfolio": { …, updatedAt } }` 반환. 형식 오류는 `400 invalid_portfolio` + `errors[]`, `portfolio` 없으면 `400 portfolio_required` |
 
 **CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
 
 - **최대 보관 건수**: 서버는 통화 기록을 5,000건까지 보관합니다(`store.js` `MAX_CALLS = 5000`, 넘으면 오래된 것부터 삭제). `POST /calls/sync` 본문 한도는 16 MB이고, processor는 3,000건 이상도 2 MB 이하 청크로 나눠 보냅니다.
 - **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.
+- **NH 보유 종목 영속화**: `POST /nh/portfolio`로 저장한 포트폴리오는 `/tmp/nh-portfolio.json`에 원자적으로 기록되고, 재시작으로 `/tmp`가 비면 이미지에 포함된 `src/nh-default-portfolio.json`(G2 NH 주식 앱의 기본 포트폴리오와 동일)으로 자동 폴백합니다. 기본 포트폴리오는 재배포 후에도 사라지지 않습니다.
 - **`POST /ask`**: `GEMINI_API_KEY`가 있으면 저장된 통화 기록 컨텍스트(최신 통화부터 최대 12,000자)와 함께 `gemini-2.5-flash`에 질문합니다. 키가 없거나 Gemini 호출이 실패하면 제목·참석자·요약·할 일·약속·전사에서 질문 키워드를 찾아(한국어 조사 제거) 관련 통화를 요약하는 폴백 답변을 반환합니다.
 - **`POST /ask-audio`**: 오디오를 `inline_data`로 Gemini에 보내 (1) 질문 받아쓰기와 (2) 통화 기록 기반 답변을 JSON으로 받습니다. 원시 PCM(16 kHz s16le mono)은 서버가 44바이트 WAV 헤더를 붙여 보냅니다. `GEMINI_API_KEY`가 없으면 `source: "unavailable"`과 안내 메시지를 반환합니다.
 - 최대 본문: JSON 4 MB, 오디오 15 MB. CORS 허용(`Access-Control-Allow-Origin: *`, 헤더 `Content-Type, x-access-key, Authorization`).
@@ -112,7 +118,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 
 | 항목 | 결과 |
 |---|---|
-| 서버 테스트 (`cd server && npm test`, node:test) | **35개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`(JSON base64 WAV / 원시 PCM / WebM, 키 없음 안내, Gemini 실패 처리)·404/405/413/CORS·재시작 후 유지 |
+| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **68개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류 |
 | 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **49개 전체 통과** (5개 파일, v0.1.1) — 프로토콜 파서/설정 검증 8, 포맷/줄바꿈/페이지네이션 17(pretext 실측으로 모든 줄이 568px 안 1줄인지 검증), 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 14(목록·200건 확대·고정 음성 줄·흔들림 방지 캡처 레이어·중복 렌더 생략·상세 페이지 넘김·R1 길게 누르기 상세/답변에서 음성 질문·폰 마이크 폴백·로딩 화면 먼저 그리기·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`, 번들 120KB 유지 — pretext는 테스트 전용) |
 | `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.1.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.1.ehpk` |

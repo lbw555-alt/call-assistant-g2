@@ -11,6 +11,9 @@
  *                              { question, answer, source }
  *   GET  /nh/quotes    public  ?symbols=SPY,005930.KS,KRW=X -> live quotes
  *                              (Yahoo Finance chart API, 2-min in-memory cache)
+ *   GET  /nh/portfolio public  { ok, updatedAt, portfolio } for the NH Stock G2 app
+ *   POST /nh/portfolio auth    { portfolio } -> validate + save (memory + disk)
+ *                              (PUT is accepted as an alias)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -35,6 +38,7 @@ const {
   SERVICE_NAME: QUOTES_SERVICE_NAME,
   SERVICE_VERSION: QUOTES_SERVICE_VERSION,
 } = require('./quotes');
+const { createPortfolioStore } = require('./nh-portfolio');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -47,7 +51,7 @@ const MAX_QUESTION_CHARS = 2000;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type, x-access-key, Authorization',
   'Access-Control-Max-Age': '600',
 };
@@ -69,6 +73,19 @@ function sendJson(res, status, payload) {
     'Cache-Control': 'no-store',
   });
   res.end(data);
+}
+
+function sendRequestError(res, err) {
+  const status = err && Number.isInteger(err.status) ? err.status : 500;
+  if (status === 413) {
+    sendJson(res, 413, { ok: false, error: 'payload_too_large' });
+    return;
+  }
+  if (status === 400) {
+    sendJson(res, 400, { ok: false, error: 'invalid_body', detail: err.message });
+    return;
+  }
+  sendJson(res, 500, { ok: false, error: 'internal_error' });
 }
 
 function readBody(req, maxBytes) {
@@ -126,6 +143,16 @@ function createApp(options = {}) {
   // Gemini fetchImpl so the two integrations never share a mock in tests.
   const quoteService =
     options.quoteService || createQuoteService({ fetchImpl: options.quoteFetchImpl, ttlMs: options.quoteTtlMs });
+  // NH Stock G2 portfolio store (`GET/POST /nh/portfolio`). Persists to
+  // /tmp/nh-portfolio.json and falls back to the bundled default portfolio
+  // whenever the free Render container restarts.
+  const portfolioStore =
+    options.portfolioStore ||
+    createPortfolioStore({
+      dbPath: options.portfolioDbPath === undefined ? undefined : options.portfolioDbPath,
+      defaultPath: options.portfolioDefaultPath,
+      now,
+    });
 
   function fxFromQuote(quote) {
     if (!quote) return null;
@@ -334,6 +361,44 @@ function createApp(options = {}) {
       return;
     }
 
+    // NH Stock G2 portfolio — GET is public (same as /nh/quotes), writes need
+    // the server access key.
+    if (path === '/nh/portfolio') {
+      if (req.method === 'GET') {
+        const snapshot = portfolioStore.snapshot();
+        sendJson(res, 200, { ok: true, updatedAt: snapshot.updatedAt, portfolio: snapshot.portfolio });
+        return;
+      }
+      if (req.method === 'POST' || req.method === 'PUT') {
+        if (!authenticate(req)) {
+          sendJson(res, 401, { ok: false, error: 'unauthorized' });
+          return;
+        }
+        try {
+          const body = parseJsonBuffer(await readBody(req, MAX_JSON_BYTES));
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            sendJson(res, 400, { ok: false, error: 'invalid_body' });
+            return;
+          }
+          if (body.portfolio === undefined || body.portfolio === null) {
+            sendJson(res, 400, { ok: false, error: 'portfolio_required' });
+            return;
+          }
+          const saved = portfolioStore.save(body.portfolio);
+          if (!saved.ok) {
+            sendJson(res, 400, { ok: false, error: 'invalid_portfolio', errors: saved.errors });
+            return;
+          }
+          sendJson(res, 200, { ok: true, updatedAt: saved.updatedAt, portfolio: saved.portfolio });
+        } catch (err) {
+          sendRequestError(res, err);
+        }
+        return;
+      }
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+      return;
+    }
+
     const protectedPaths = ['/calls', '/calls/sync', '/ask', '/ask-audio'];
     if (!protectedPaths.includes(path)) {
       sendJson(res, 404, { ok: false, error: 'not_found' });
@@ -432,16 +497,7 @@ function createApp(options = {}) {
 
       sendJson(res, 404, { ok: false, error: 'not_found' });
     } catch (err) {
-      const status = err && Number.isInteger(err.status) ? err.status : 500;
-      if (status === 413) {
-        sendJson(res, 413, { ok: false, error: 'payload_too_large' });
-        return;
-      }
-      if (status === 400) {
-        sendJson(res, 400, { ok: false, error: 'invalid_body', detail: err.message });
-        return;
-      }
-      sendJson(res, 500, { ok: false, error: 'internal_error' });
+      sendRequestError(res, err);
     }
   }
 
@@ -451,7 +507,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store };
+  return { server, store, portfolioStore };
 }
 
 module.exports = {

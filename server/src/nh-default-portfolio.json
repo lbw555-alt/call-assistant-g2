@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-24T00:29:00+09:00",
+  "source": "NH투자증권 앱 캡처 (2026-12-24 00:29 KST)",
+  "accounts": [
+    {
+      "id": "us",
+      "name": "미국주식",
+      "currency": "USD",
+      "cash": 709.46,
+      "note": "계좌 208-01-933179 + 미국 '내 주식' 목록",
+      "holdings": [
+        { "symbol": "SPY", "name": "SPY S&P500", "qty": 282, "avgPrice": 630.5 },
+        { "symbol": "QQQ", "name": "QQQ 나스닥100", "qty": 1, "avgPrice": 593.74 },
+        { "symbol": "MSFT", "name": "마이크로소프트", "qty": 1, "avgPrice": 395.31 },
+        { "symbol": "TSLA", "name": "테슬라", "qty": 1, "avgPrice": 402.88 },
+        { "symbol": "AAPL", "name": "애플", "qty": 1, "avgPrice": 262.82 },
+        { "symbol": "TQQQ", "name": "TQQQ QQQ3배", "qty": 6, "avgPrice": 43.21 },
+        { "symbol": "GOOGL", "name": "알파벳 A", "qty": 1, "avgPrice": 298.24 },
+        { "symbol": "PLTR", "name": "팔란티어", "qty": 1, "avgPrice": 136.79 },
+        { "symbol": "NVDA", "name": "엔비디아", "qty": 1, "avgPrice": 181.19 },
+        { "symbol": "EWY", "name": "EWY 한국ETF", "qty": 1, "avgPrice": null, "note": "평가 $125.29, 매입가 추가 캡처 대기" }
+      ]
+    },
+    {
+      "id": "kr",
+      "name": "국내주식",
+      "currency": "KRW",
+      "cash": 0,
+      "holdings": [
+        { "symbol": "005930.KS", "name": "삼성전자", "qty": 126, "avgPrice": 279289.73 },
+        { "symbol": "069500.KS", "name": "KODEX 200", "qty": 66, "avgPrice": 86136.36 },
+        { "symbol": "086790.KS", "name": "하나금융지주", "qty": 13, "avgPrice": 86353.85 },
+        { "symbol": "000660.KS", "name": "SK하이닉스", "qty": 1, "avgPrice": 918091 },
+        { "symbol": "005490.KS", "name": "POSCO홀딩스", "qty": 3, "avgPrice": 323666.67 },
+        { "symbol": "000815.KS", "name": "삼성화재우", "qty": 2, "avgPrice": 345750 },
+        { "symbol": "033780.KS", "name": "KT&G", "qty": 4, "avgPrice": 130600 }
+      ]
+    },
+    {
+      "id": "pension",
+      "name": "연금저축",
+      "currency": "KRW",
+      "cash": 200768,
+      "holdings": [
+        { "symbol": "360750.KS", "name": "ACE 미국S&P500", "qty": 544, "avgPrice": 26248.71, "note": "수량은 평가금액 13,191,760원 ÷ 시세로 역산한 추정치" },
+        { "symbol": "367380.KS", "name": "ACE 미국나스닥100", "qty": 382, "avgPrice": 31530.9162 },
+        { "symbol": "396500.KS", "name": "TIGER 반도체TOP10", "qty": 31, "avgPrice": 33717.1 }
+      ]
+    }
+  ]
+}
