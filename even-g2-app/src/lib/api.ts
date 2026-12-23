@@ -90,7 +90,10 @@ export class CallAssistantClient {
   }
 
   async getCalls(): Promise<CallsResponse> {
-    const raw = await this.request<unknown>('/calls', { method: 'GET' }, 20_000)
+    // The glasses only show the latest calls; the full store (1,000+ records,
+    // several MB) made the app slow or time out on the free Render server.
+    // Voice/text questions still search the whole store server-side.
+    const raw = await this.request<unknown>('/calls?limit=100', { method: 'GET' }, 20_000)
     const parsed = parseCallsResponse(raw)
     return { ok: true, ...parsed }
   }

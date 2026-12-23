@@ -330,7 +330,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
     expectScreenFits(bridge.content)
   })
 
-  it('lists up to 200 calls even when the server holds more', async () => {
+  it('lists only the latest 100 calls even when the server holds more', async () => {
     const server = await startServer()
     cleanups.push(server.close)
     const calls = Array.from({ length: 205 }, (_, i) => ({
@@ -347,13 +347,15 @@ describe('CallAssistantController end-to-end with the real server', () => {
 
     const { bridge, controller } = makeController(server.base)
     await controller.start()
-    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/200'), 4000, 'list')
+    // GET /calls?limit=100 keeps the glasses payload small on a large store.
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/100'), 4000, 'list')
+    expect(controller.getStatus().callsCount).toBe(100)
 
-    for (let i = 0; i < 199; i += 1) bridge.emit({ textEvent: { eventType: 1 } })
-    await waitFor(() => bridge.content.includes('통화 비서 200/200'), 4000, 'cursor on 200th')
+    for (let i = 0; i < 99; i += 1) bridge.emit({ textEvent: { eventType: 1 } })
+    await waitFor(() => bridge.content.includes('통화 비서 100/100'), 4000, 'cursor on 100th')
     expect(bridge.content).toContain('▶ ')
-    expect(bridge.content).toContain('콜 199')
-    expect(bridge.content).not.toContain('콜 200')
+    expect(bridge.content).toContain('콜 99')
+    expect(bridge.content).not.toContain('콜 100')
     expect(bridge.content).toContain(`  ${VOICE_ITEM}`)
     expectScreenFits(bridge.content)
   })
@@ -428,6 +430,37 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => bridge.content.split('\n')[0].startsWith('1/'), 2000, 'page 1 again')
 
     // Scroll inside detail does not leave the detail screen.
+    expect(controller.getStatus().screen).toBe('detail')
+  })
+
+  it('handles scroll events delivered through sysEvent (R1 ring scroll)', async () => {
+    const server = await startServer()
+    cleanups.push(server.close)
+    const transcript = Array.from({ length: 80 }, (_, i) => ({
+      speaker: i % 2 === 0 ? '화자1' : '화자2',
+      text: `문장 ${i + 1}: ` + '내용 '.repeat(30),
+    }))
+    await syncCalls(server.base, [{ ...CALL_A, transcript }])
+
+    const { bridge, controller } = makeController(server.base)
+    await controller.start()
+    await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
+
+    // R1 ring scroll on the list moves the cursor (delivered as sysEvent only).
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice via sysEvent scroll')
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT, eventSource: RING } })
+    await waitFor(() => bridge.content.includes('통화 비서 1/1 · 탭: 열기'), 2000, 'cursor back on call via sysEvent scroll')
+
+    bridge.emit({ sysEvent: {} })
+    await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.split('\n')[0].startsWith('1/'), 2000, 'detail page 1')
+
+    // R1 ring scroll up -> next page; down -> previous page.
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT, eventSource: RING } })
+    await waitFor(() => bridge.content.split('\n')[0].startsWith('2/'), 2000, 'page 2 via sysEvent scroll')
+    expectScreenFits(bridge.content)
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
+    await waitFor(() => bridge.content.split('\n')[0].startsWith('1/'), 2000, 'page 1 via sysEvent scroll')
     expect(controller.getStatus().screen).toBe('detail')
   })
 

@@ -71,7 +71,9 @@ const CAPTURE_CONTAINER_ID = 1
 const CAPTURE_CONTAINER_NAME = 'evt'
 
 // List screen: header + separator + pinned voice item + up to 6 calls = 9 lines.
-const MAX_LIST_CALLS = 200
+// The client fetches only the latest 100 calls (`GET /calls?limit=100`) so the
+// glasses stay fast on a large store (1,000+ records).
+const MAX_LIST_CALLS = 100
 const LIST_ROWS = 6
 const VOICE_HINT = ' · R1 길게'
 
@@ -358,11 +360,13 @@ export class CallAssistantController {
       await this.handleListSelect(index, event.listEvent.currentSelectItemName)
       return
     }
-    if (textType === OsEventTypeList.SCROLL_TOP_EVENT) {
+    // R1 ring scroll (and temple swipes on some firmware) arrives through
+    // `sysEvent` rather than `textEvent`, so check both.
+    if (sysType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_TOP_EVENT) {
       this.handleScroll(1) // swipe up -> next page
       return
     }
-    if (textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
+    if (sysType === OsEventTypeList.SCROLL_BOTTOM_EVENT || textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
       this.handleScroll(-1) // swipe down -> previous page
       return
     }

@@ -106,7 +106,7 @@ export class SettingsView {
     this.root.innerHTML = `
       <header class="app-header">
         <h1>Call Secretary G2</h1>
-        <span class="badge">v0.1.2 · 통화 비서</span>
+        <span class="badge">v0.1.3 · 통화 비서</span>
       </header>
       ${
         this.preview

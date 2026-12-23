@@ -77,6 +77,27 @@ describe('CallAssistantClient against the real server', () => {
     await expect(wrong.getCalls()).rejects.toThrow('액세스 키가 맞지 않습니다.')
   })
 
+  it('getCalls() only fetches the latest 100 calls from a large store', async () => {
+    const server = await startServer()
+    cleanups.push(server.close)
+    const calls = Array.from({ length: 150 }, (_, i) => ({
+      ...CALL_A,
+      id: `c${i}`,
+      fileName: `c${i}.m4a`,
+      recordedAt: new Date(Date.parse('2026-12-22T09:00:00.000Z') - i * 60_000).toISOString(),
+      title: `콜 ${i}`,
+    }))
+    await syncCalls(server.base, calls)
+
+    const client = new CallAssistantClient(server.base, ACCESS_KEY)
+    const res = await client.getCalls()
+    expect(res.ok).toBe(true)
+    expect(res.calls).toHaveLength(100)
+    expect(res.calls[0].title).toBe('콜 0')
+    expect(res.calls[99].title).toBe('콜 99')
+    expect(res.callsCount).toBe(150)
+  })
+
   it('ask() answers with the keyword fallback when no Gemini key is configured', async () => {
     const server = await startServer()
     cleanups.push(server.close)
