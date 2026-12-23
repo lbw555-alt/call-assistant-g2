@@ -214,8 +214,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
     expect(bridge.content).toContain('· [할 일] 항공편 견적 회신')
     expect(bridge.content).toContain('위아래: 페이지 · R1 길게: 질문 · 탭: 목록')
 
-    // Swipe up -> detail page 2: the speaker-labelled transcript.
-    bridge.emit({ textEvent: { eventType: 1 } })
+    // Ring down (SCROLL_BOTTOM_EVENT=2) -> detail page 2: the speaker-labelled transcript.
+    bridge.emit({ textEvent: { eventType: 2 } })
     await waitFor(() => bridge.content.startsWith('2/2 · ') && bridge.content.includes('화자1:'), 2000, 'detail page 2')
     expectScreenFits(bridge.content)
     expect(bridge.content).toContain('화자1: 4월 10일에 출발하는 항공편을 찾아봐 주세요.')
@@ -225,8 +225,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
     bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/2'), 4000, 'back to list')
 
-    // Move down to the second call: the voice item stays pinned at the top.
-    bridge.emit({ textEvent: { eventType: 1 } })
+    // Ring down (SCROLL_BOTTOM_EVENT=2) to the second call: the voice item stays pinned at the top.
+    bridge.emit({ textEvent: { eventType: 2 } })
     await waitFor(() => bridge.content.includes('통화 비서 2/2'), 2000, 'cursor moved')
     expect(bridge.content).toContain('▶ 12/20 21:00')
     expect(bridge.content).toContain(`  ${VOICE_ITEM}`)
@@ -290,8 +290,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await new Promise((r) => setTimeout(r, 250))
     expect(bridge.updates.length).toBe(before)
 
-    // A real change (cursor move) still reaches the glasses.
-    bridge.emit({ textEvent: { eventType: 2 } })
+    // A real change (cursor move up to the voice item) still reaches the glasses.
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.includes('▶ [음성 질문하기]'), 2000, 'cursor on voice')
     expect(bridge.updates.length).toBe(before + 1)
   })
@@ -315,14 +315,14 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/12'), 4000, 'list')
 
-    // Up one -> cursor on the pinned voice item.
-    bridge.emit({ textEvent: { eventType: 2 } })
+    // Ring up (SCROLL_TOP_EVENT=1) -> cursor on the pinned voice item.
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
     expect(bridge.content).toContain('통화 비서 12건 · 음성 질문 선택')
     expectScreenFits(bridge.content)
 
-    // Down four -> cursor on the 4th call; the voice row is still the 3rd line.
-    for (let i = 0; i < 5; i += 1) bridge.emit({ textEvent: { eventType: 1 } })
+    // Ring down (SCROLL_BOTTOM_EVENT=2) -> cursor on the 5th call; the voice row is still the 3rd line.
+    for (let i = 0; i < 5; i += 1) bridge.emit({ textEvent: { eventType: 2 } })
     await waitFor(() => bridge.content.includes('통화 비서 5/12'), 2000, 'cursor on 5th')
     const lines = bridge.content.split('\n')
     expect(lines[2]).toBe(`  ${VOICE_ITEM} · R1 길게`)
@@ -351,7 +351,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/100'), 4000, 'list')
     expect(controller.getStatus().callsCount).toBe(100)
 
-    for (let i = 0; i < 99; i += 1) bridge.emit({ textEvent: { eventType: 1 } })
+    for (let i = 0; i < 99; i += 1) bridge.emit({ textEvent: { eventType: 2 } })
     await waitFor(() => bridge.content.includes('통화 비서 100/100'), 4000, 'cursor on 100th')
     expect(bridge.content).toContain('▶ ')
     expect(bridge.content).toContain('콜 99')
@@ -382,8 +382,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
     bridge.emit({ textEvent: { eventType: OsEventTypeList.DOUBLE_CLICK_EVENT } })
     await waitFor(() => controller.getStatus().screen === 'list', 4000, 'back to list by textEvent double tap')
 
-    // Move the cursor to the pinned voice item and tap it via textEvent -> recording.
-    bridge.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT } })
+    // Move the cursor up to the pinned voice item and tap it via textEvent -> recording.
+    bridge.emit({ textEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT } })
     await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
     bridge.emit({ textEvent: { eventType: OsEventTypeList.CLICK_EVENT } })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording by textEvent tap')
@@ -421,12 +421,12 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.split('\n')[0].startsWith('1/'), 2000, 'detail page 1')
     expectScreenFits(bridge.content)
 
-    // Swipe up (SCROLL_TOP_EVENT=1) -> next page.
-    bridge.emit({ textEvent: { eventType: 1 } })
+    // Ring down (SCROLL_BOTTOM_EVENT=2) -> next page.
+    bridge.emit({ textEvent: { eventType: 2 } })
     await waitFor(() => bridge.content.split('\n')[0].startsWith('2/'), 2000, 'page 2')
     expectScreenFits(bridge.content)
-    // Swipe down (SCROLL_BOTTOM_EVENT=2) -> previous page.
-    bridge.emit({ textEvent: { eventType: 2 } })
+    // Ring up (SCROLL_TOP_EVENT=1) -> previous page.
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.split('\n')[0].startsWith('1/'), 2000, 'page 1 again')
 
     // Scroll inside detail does not leave the detail screen.
@@ -447,19 +447,21 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
 
     // R1 ring scroll on the list moves the cursor (delivered as sysEvent only).
-    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
-    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice via sysEvent scroll')
+    // Ring up (SCROLL_TOP_EVENT) -> cursor up to the voice item.
     bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT, eventSource: RING } })
+    await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice via sysEvent scroll')
+    // Ring down (SCROLL_BOTTOM_EVENT) -> cursor back down to the call.
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
     await waitFor(() => bridge.content.includes('통화 비서 1/1 · 탭: 열기'), 2000, 'cursor back on call via sysEvent scroll')
 
     bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'detail' && bridge.content.split('\n')[0].startsWith('1/'), 2000, 'detail page 1')
 
-    // R1 ring scroll up -> next page; down -> previous page.
-    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT, eventSource: RING } })
+    // R1 ring scroll down -> next page; up -> previous page.
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
     await waitFor(() => bridge.content.split('\n')[0].startsWith('2/'), 2000, 'page 2 via sysEvent scroll')
     expectScreenFits(bridge.content)
-    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_BOTTOM_EVENT, eventSource: RING } })
+    bridge.emit({ sysEvent: { eventType: OsEventTypeList.SCROLL_TOP_EVENT, eventSource: RING } })
     await waitFor(() => bridge.content.split('\n')[0].startsWith('1/'), 2000, 'page 1 via sysEvent scroll')
     expect(controller.getStatus().screen).toBe('detail')
   })
@@ -488,7 +490,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
 
     // Move cursor up to the voice item (index 0) and tap.
-    bridge.emit({ textEvent: { eventType: 2 } })
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
     bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
@@ -580,8 +582,8 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
 
-    // Too-short recording: move cursor to voice item (index 0), tap, then tap right after the mic opens.
-    bridge.emit({ textEvent: { eventType: 2 } })
+    // Too-short recording: move cursor up to voice item (index 0), tap, then tap right after the mic opens.
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
     bridge.emit({ sysEvent: {} })
     await waitFor(() => controller.getStatus().screen === 'recording', 2000, 'recording')
@@ -615,7 +617,7 @@ describe('CallAssistantController end-to-end with the real server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'list' && bridge.content.includes('통화 비서 1/1'), 4000, 'list')
 
-    bridge.emit({ textEvent: { eventType: 2 } })
+    bridge.emit({ textEvent: { eventType: 1 } })
     await waitFor(() => bridge.content.includes(`▶ ${VOICE_ITEM}`), 2000, 'cursor on voice')
     bridge.emit({ sysEvent: {} })
     await waitFor(() => bridge.audioControlCalls.length === 2, 2000, 'glasses -> phone fallback')

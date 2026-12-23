@@ -361,13 +361,16 @@ export class CallAssistantController {
       return
     }
     // R1 ring scroll (and temple swipes on some firmware) arrives through
-    // `sysEvent` rather than `textEvent`, so check both.
+    // `sysEvent` rather than `textEvent`, so check both. On the G2, rolling the
+    // ring up reports SCROLL_TOP_EVENT: it moves the cursor up / to the
+    // previous page (-1), and rolling down reports SCROLL_BOTTOM_EVENT, which
+    // moves the cursor down / to the next page (+1).
     if (sysType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_TOP_EVENT) {
-      this.handleScroll(1) // swipe up -> next page
+      this.handleScroll(-1) // ring up -> cursor up / previous page
       return
     }
     if (sysType === OsEventTypeList.SCROLL_BOTTOM_EVENT || textType === OsEventTypeList.SCROLL_BOTTOM_EVENT) {
-      this.handleScroll(-1) // swipe down -> previous page
+      this.handleScroll(1) // ring down -> cursor down / next page
       return
     }
     if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
