@@ -39,7 +39,7 @@ projects/call-assistant-g2/
 
 ## 서버 API (`server/`)
 
-Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`는 공개입니다.
+Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`와 `/nh/quotes`는 공개입니다.
 
 | 메서드·경로 | 요청 | 응답 |
 |---|---|---|
@@ -48,6 +48,7 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 | `POST /calls/sync` | 통화 배열 / `{ "calls": [...] }` / `{ "call": {...} }` / 통화 객체 하나. `{ "replace": true, "calls": [...] }`이면 목록에 없는 기존 기록을 삭제하고 정확히 일치시킴 | `{ "ok": true, "upserted": 1, "rejected": 0, "callsCount": 1, "updatedAt": … }` (`replace`면 `removed`, `replaced` 포함) |
 | `POST /ask` | `{ "question": "항공편은 언제 출발해?" }` | `{ "ok": true, "question": …, "answer": …, "source": "gemini" \| "fallback", "usedCalls": [...] }` |
 | `POST /ask-audio` | JSON `{ "audioBase64": "...", "mimeType": "audio/wav" }` 또는 바이너리 본문(`Content-Type: audio/wav \| audio/webm \| audio/pcm; rate=16000`) | `{ "ok": true, "question": "받아쓴 질문", "answer": "답변", "source": "gemini" \| "unavailable" \| "error" }` |
+| `GET /nh/quotes` | **공개(인증 없음)**, `?symbols=SPY,005930.KS,KRW=X` (최대 40종목) | `{ "ok": true, "service": "nh-stock-g2-quotes", "version": "0.1.0", "asOf": …, "quotes": { SYMBOL: { symbol, price, prevClose, change, changePercent, currency, name, marketTime, stale? } }, "missing": [...], "stale": [...], "fx": { symbol: "KRW=X", rate, prevClose, change, changePercent, marketTime, stale } }` — G2 NH 주식 안경 앱용 Yahoo Finance 시세(2분 메모리 캐시, 실패 시 30분 stale 폴백). 잘못된 티커는 `400 invalid_symbol`, 없으면 `400 symbols_required` |
 
 **CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
 

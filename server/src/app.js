@@ -9,6 +9,8 @@
  *   POST /ask          auth    { question } -> { question, answer, source }
  *   POST /ask-audio    auth    base64 JSON or raw audio (WAV/WebM/PCM) ->
  *                              { question, answer, source }
+ *   GET  /nh/quotes    public  ?symbols=SPY,005930.KS,KRW=X -> live quotes
+ *                              (Yahoo Finance chart API, 2-min in-memory cache)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -26,6 +28,13 @@ const {
   fallbackAnswer,
 } = require('./ask');
 const { decodeBase64Audio, prepareAudioForGemini } = require('./audio');
+const {
+  createQuoteService,
+  parseSymbolList,
+  FX_SYMBOL,
+  SERVICE_NAME: QUOTES_SERVICE_NAME,
+  SERVICE_VERSION: QUOTES_SERVICE_VERSION,
+} = require('./quotes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -113,6 +122,23 @@ function createApp(options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const store = new CallStore({ dbPath, now });
   store.load();
+  // NH Stock G2 quote service (`GET /nh/quotes`). Kept separate from the
+  // Gemini fetchImpl so the two integrations never share a mock in tests.
+  const quoteService =
+    options.quoteService || createQuoteService({ fetchImpl: options.quoteFetchImpl, ttlMs: options.quoteTtlMs });
+
+  function fxFromQuote(quote) {
+    if (!quote) return null;
+    return {
+      symbol: FX_SYMBOL,
+      rate: quote.price,
+      prevClose: quote.prevClose,
+      change: quote.change,
+      changePercent: quote.changePercent,
+      marketTime: quote.marketTime,
+      stale: quote.stale === true,
+    };
+  }
 
   function authenticate(req) {
     if (!accessKey) return true;
@@ -271,6 +297,40 @@ function createApp(options = {}) {
         callsCount: store.count(),
         updatedAt: store.updatedAt,
       });
+      return;
+    }
+
+    // Public market data for the G2 NH 주식 glasses app — no access key.
+    if (path === '/nh/quotes') {
+      if (req.method !== 'GET') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return;
+      }
+      const rawSymbols = url.searchParams.get('symbols');
+      const { symbols, invalid } = parseSymbolList(rawSymbols ?? '');
+      if (invalid.length > 0) {
+        sendJson(res, 400, { ok: false, error: 'invalid_symbol', invalid });
+        return;
+      }
+      if (symbols.length === 0) {
+        sendJson(res, 400, { ok: false, error: 'symbols_required' });
+        return;
+      }
+      try {
+        const result = await quoteService.getQuotes(symbols);
+        sendJson(res, 200, {
+          ok: true,
+          service: QUOTES_SERVICE_NAME,
+          version: QUOTES_SERVICE_VERSION,
+          asOf: now(),
+          quotes: result.quotes,
+          missing: result.missing,
+          stale: result.stale,
+          fx: fxFromQuote(result.quotes[FX_SYMBOL]),
+        });
+      } catch (err) {
+        sendJson(res, 500, { ok: false, error: 'internal_error' });
+      }
       return;
     }
 
