@@ -14,6 +14,9 @@
  *   GET  /nh/portfolio public  { ok, updatedAt, portfolio } for the NH Stock G2 app
  *   POST /nh/portfolio auth    { portfolio } -> validate + save (memory + disk)
  *                              (PUT is accepted as an alias)
+ *   /cal/*             auth    Calendar Tasks G2 routes mounted from ./cal-routes.js
+ *                              (GET /cal/state, POST /cal/state/sync, POST /cal/tasks/action,
+ *                               GET /cal/actions, POST /cal/actions/ack)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -39,6 +42,7 @@ const {
   SERVICE_VERSION: QUOTES_SERVICE_VERSION,
 } = require('./quotes');
 const { createPortfolioStore } = require('./nh-portfolio');
+const { createCalRoutes } = require('./cal-routes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -153,6 +157,16 @@ function createApp(options = {}) {
       defaultPath: options.portfolioDefaultPath,
       now,
     });
+
+  // Calendar Tasks G2 routes (`/cal/*`). Pure module that handles only /cal
+  // paths and returns false for everything else. Shares ACCESS_KEY with the
+  // relay; state persists to /tmp/cal-db.json (free Render /tmp resets on
+  // restart — sync_google.py re-pushes the full mirror with replace:true).
+  const calRoutes = options.calRoutes || createCalRoutes({
+    accessKey,
+    dbPath: options.calDbPath === undefined ? process.env.CAL_DB_PATH || '/tmp/cal-db.json' : options.calDbPath,
+    now,
+  });
 
   function fxFromQuote(quote) {
     if (!quote) return null;
@@ -313,6 +327,9 @@ function createApp(options = {}) {
       res.end();
       return;
     }
+
+    // Calendar Tasks G2 (`/cal/*`) — handles its own paths, returns false otherwise.
+    if (await calRoutes.handle(req, res)) return;
 
     if (path === '/health') {
       if (req.method !== 'GET') {
@@ -507,7 +524,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store, portfolioStore };
+  return { server, store, portfolioStore, calRoutes };
 }
 
 module.exports = {

@@ -25,7 +25,9 @@ projects/call-assistant-g2/
 │   ├── src/quotes.js             ← G2 NH 주식 시세(Yahoo chart API, 2분 메모리 캐시) + /nh/quotes
 │   ├── src/nh-portfolio.js       ← G2 NH 주식 보유 종목 검증·저장 (/nh/portfolio, /tmp/nh-portfolio.json)
 │   ├── src/nh-default-portfolio.json ← 기본 포트폴리오 (재시작 시 폴백)
-│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio)
+│   ├── src/cal-routes.js         ← Calendar Tasks G2 라우터 (`/cal/*`만 처리, 나머지는 호스트로 넘김)
+│   ├── src/cal-store.js          ← Calendar Tasks G2 이벤트·할 일·4분면·액션 큐 저장 (/tmp/cal-db.json)
+│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio/cal-mount)
 │   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
 ├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callsecretaryg2)
 │   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Secretary G2)
@@ -42,7 +44,7 @@ projects/call-assistant-g2/
 
 ## 서버 API (`server/`)
 
-Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`, `/nh/quotes`와 `GET /nh/portfolio`는 공개입니다.
+Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/calls/sync`, `/ask`, `/ask-audio`와 `/cal/*`는 `x-access-key: <ACCESS_KEY>` 헤더(또는 `Authorization: Bearer <ACCESS_KEY>`)가 필요합니다. `ACCESS_KEY`가 비어 있으면 로컬 개발용으로 인증을 끕니다. `/health`, `/nh/quotes`와 `GET /nh/portfolio`는 공개입니다.
 
 | 메서드·경로 | 요청 | 응답 |
 |---|---|---|
@@ -56,6 +58,8 @@ Render 무료 플랜 Docker 배포용. `ACCESS_KEY`가 설정되면 `/calls`, `/
 | `POST /nh/portfolio` (`PUT` 가능) | 헤더 인증(`x-access-key`), `{ "portfolio": { … } }` | 검증(앱의 `validatePortfolio`와 동일 규칙) 후 메모리 + `/tmp/nh-portfolio.json`에 저장하고 `{ "ok": true, "updatedAt": <ISO>, "portfolio": { …, updatedAt } }` 반환. 형식 오류는 `400 invalid_portfolio` + `errors[]`, `portfolio` 없으면 `400 portfolio_required` |
 
 **CallRecord 필드**: `id`, `fileName`, `recordedAt`(ISO), `title`, `participants[]`, `summary`, `actionItems[]`, `events[]`(`{ title, date, time, location }`), `transcript[]`(`{ speaker, text }`), (`processedAt` 선택).
+
+**Calendar Tasks G2 (`/cal/*`, `projects/calendar-tasks-g2/server/src`에서 병합)**: 같은 `ACCESS_KEY`로 인증하며 `/tmp/cal-db.json`(`CAL_DB_PATH`로 변경 가능)에 저장합니다. `GET /cal/state`(이벤트·활성 할 일·4분면 카운트), `POST /cal/state/sync`(`{ replace: true, events, tasks }` 미러 교체), `POST /cal/tasks/action`(`{ id, action: complete|move|delete, quadrant? }`), `GET /cal/actions?status=pending|applied|failed|all`, `POST /cal/actions/ack`. 자세한 형식은 `projects/calendar-tasks-g2/README.md` 참고.
 
 - **최대 보관 건수**: 서버는 통화 기록을 5,000건까지 보관합니다(`store.js` `MAX_CALLS = 5000`, 넘으면 오래된 것부터 삭제). `POST /calls/sync` 본문 한도는 16 MB이고, processor는 3,000건 이상도 2 MB 이하 청크로 나눠 보냅니다.
 - **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.
@@ -118,7 +122,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 
 | 항목 | 결과 |
 |---|---|
-| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **68개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류 |
+| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **71개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류, `/cal/*` 마운트(인증·sync·action·ack, 기존 라우트 유지) |
 | 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **49개 전체 통과** (5개 파일, v0.1.1) — 프로토콜 파서/설정 검증 8, 포맷/줄바꿈/페이지네이션 17(pretext 실측으로 모든 줄이 568px 안 1줄인지 검증), 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 14(목록·200건 확대·고정 음성 줄·흔들림 방지 캡처 레이어·중복 렌더 생략·상세 페이지 넘김·R1 길게 누르기 상세/답변에서 음성 질문·폰 마이크 폴백·로딩 화면 먼저 그리기·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`, 번들 120KB 유지 — pretext는 테스트 전용) |
 | `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.1.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.1.ehpk` |
