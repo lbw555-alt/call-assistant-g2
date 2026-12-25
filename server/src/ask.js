@@ -355,6 +355,34 @@ async function askAudioWithGemini({
   throw new Error('Gemini returned an empty audio answer');
 }
 
+const TRANSCRIBE_PROMPT =
+  '첨부한 오디오는 사용자가 스마트 안경으로 녹음한 한국어 질문입니다. ' +
+  '질문만 정확히 받아쓰세요. 설명·따옴표·머리말 없이 받아쓴 질문 한 줄만 한국어로 출력하세요. ' +
+  '들리지 않거나 비어 있으면 빈 문자열만 출력하세요.';
+
+/** Speech-to-text only (used by D-Cast G2 /dcast/ask-audio). Returns { text }. */
+async function transcribeWithGemini({ apiKey, model = DEFAULT_MODEL, audioBase64, mimeType, fetchImpl = fetch, timeoutMs = 60_000 }) {
+  const body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: TRANSCRIBE_PROMPT }, { inline_data: { mime_type: mimeType, data: audioBase64 } }],
+      },
+    ],
+    generationConfig: { temperature: 0, maxOutputTokens: 512 },
+  };
+  const data = await geminiGenerate({ apiKey, model, body, fetchImpl, timeoutMs });
+  const raw = responseText(data);
+  const text = raw
+    .replace(/^```[\s\S]*?```$/, (m) => m.replace(/^```[a-z]*\s*/i, '').replace(/```$/, ''))
+    .trim()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text) throw new Error('Gemini returned an empty transcript');
+  return { text: truncate(text, 400) };
+}
+
 function hashKey(value) {
   return crypto.createHash('sha256').update(String(value || ''), 'utf8').digest('hex').slice(0, 12);
 }
@@ -365,6 +393,7 @@ module.exports = {
   MAX_ANSWER_CHARS,
   NO_KEY_AUDIO_MESSAGE,
   ASK_SYSTEM_PROMPT,
+  TRANSCRIBE_PROMPT,
   buildContext,
   formatCallForContext,
   formatEventLine,
@@ -375,5 +404,6 @@ module.exports = {
   geminiGenerate,
   askWithGemini,
   askAudioWithGemini,
+  transcribeWithGemini,
   hashKey,
 };

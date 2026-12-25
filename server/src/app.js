@@ -19,6 +19,9 @@
  *                               GET /cal/actions, POST /cal/actions/ack)
  *   /g2-control/*      auth    G2 Control MacroDroid webhook relay mounted from ./g2-control-routes.js
  *                              (GET/POST /g2-control/config, POST /g2-control/trigger)
+ *   /dcast/*           auth    D-Cast G2 routes mounted from ./dcast-routes.js
+ *                              (POST /dcast/ask, POST /dcast/ask-audio, GET /dcast/pending,
+ *                               POST /dcast/pending/ack, POST /dcast/messages, GET /dcast/state)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -46,6 +49,7 @@ const {
 const { createPortfolioStore } = require('./nh-portfolio');
 const { createCalRoutes } = require('./cal-routes');
 const { createG2ControlRoutes } = require('./g2-control-routes');
+const { createDcastRoutes } = require('./dcast-routes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -184,6 +188,21 @@ function createApp(options = {}) {
           : options.g2ControlDbPath,
       now,
       fetchImpl: options.g2ControlFetchImpl || fetch,
+    });
+
+  // D-Cast G2 routes (`/dcast/*`) — glasses app ↔ D-Cast phone relay.
+  // Questions, AI answers and the leader's final conclusion persist to
+  // /tmp/dcast-db.json (DCAST_DB_PATH overrides; free Render wipes /tmp on restart).
+  const dcastRoutes =
+    options.dcastRoutes ||
+    createDcastRoutes({
+      accessKey,
+      dbPath: options.dcastDbPath === undefined ? process.env.DCAST_DB_PATH || '/tmp/dcast-db.json' : options.dcastDbPath,
+      now,
+      geminiApiKey: options.dcastGeminiApiKey === undefined ? geminiApiKey : options.dcastGeminiApiKey,
+      model: options.dcastModel || model,
+      fetchImpl: options.dcastFetchImpl || fetchImpl,
+      audioTimeoutMs: options.audioTimeoutMs,
     });
 
   function fxFromQuote(quote) {
@@ -351,6 +370,9 @@ function createApp(options = {}) {
 
     // G2 Control (`/g2-control/*`) — handles its own paths, returns false otherwise.
     if (await g2ControlRoutes.handle(req, res)) return;
+
+    // D-Cast G2 (`/dcast/*`) — handles its own paths, returns false otherwise.
+    if (await dcastRoutes.handle(req, res)) return;
 
     if (path === '/health') {
       if (req.method !== 'GET') {
@@ -545,7 +567,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store, portfolioStore, calRoutes, g2ControlRoutes };
+  return { server, store, portfolioStore, calRoutes, g2ControlRoutes, dcastRoutes };
 }
 
 module.exports = {
