@@ -22,6 +22,10 @@
  *   /dcast/*           auth    D-Cast G2 routes mounted from ./dcast-routes.js
  *                              (POST /dcast/ask, POST /dcast/ask-audio, GET /dcast/pending,
  *                               POST /dcast/pending/ack, POST /dcast/messages, GET /dcast/state)
+ *   /pickle/*          auth    Pickle G2 standalone routes mounted from ./pickle-routes.js —
+ *                              answers on the server itself (no tablet / D-Cast polling)
+ *                              (GET /pickle/state, POST /pickle/ask, POST /pickle/ask-audio,
+ *                               DELETE /pickle/state)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -50,6 +54,7 @@ const { createPortfolioStore } = require('./nh-portfolio');
 const { createCalRoutes } = require('./cal-routes');
 const { createG2ControlRoutes } = require('./g2-control-routes');
 const { createDcastRoutes } = require('./dcast-routes');
+const { createPickleRoutes } = require('./pickle-routes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -203,6 +208,26 @@ function createApp(options = {}) {
       model: options.dcastModel || model,
       fetchImpl: options.dcastFetchImpl || fetchImpl,
       audioTimeoutMs: options.audioTimeoutMs,
+    });
+
+  // Pickle G2 standalone routes (`/pickle/*`) — the server answers the glasses
+  // itself with Gemini using the context already held in the stores above
+  // (calendar/tasks, call summaries, NH portfolio). Fully separate from
+  // `/dcast/*`. State persists to /tmp/pickle-db.json (PICKLE_DB_PATH overrides).
+  const pickleRoutes =
+    options.pickleRoutes ||
+    createPickleRoutes({
+      accessKey,
+      dbPath: options.pickleDbPath === undefined ? process.env.PICKLE_DB_PATH || '/tmp/pickle-db.json' : options.pickleDbPath,
+      now,
+      geminiApiKey: options.pickleGeminiApiKey === undefined ? geminiApiKey : options.pickleGeminiApiKey,
+      model: options.pickleModel || model,
+      fetchImpl: options.pickleFetchImpl || fetchImpl,
+      audioTimeoutMs: options.pickleAudioTimeoutMs,
+      answerTimeoutMs: options.pickleAnswerTimeoutMs,
+      calStore: calRoutes.store,
+      callStore: store,
+      portfolioStore,
     });
 
   function fxFromQuote(quote) {
@@ -373,6 +398,9 @@ function createApp(options = {}) {
 
     // D-Cast G2 (`/dcast/*`) — handles its own paths, returns false otherwise.
     if (await dcastRoutes.handle(req, res)) return;
+
+    // Pickle G2 standalone (`/pickle/*`) — handles its own paths, returns false otherwise.
+    if (await pickleRoutes.handle(req, res)) return;
 
     if (path === '/health') {
       if (req.method !== 'GET') {
@@ -567,7 +595,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store, portfolioStore, calRoutes, g2ControlRoutes, dcastRoutes };
+  return { server, store, portfolioStore, calRoutes, g2ControlRoutes, dcastRoutes, pickleRoutes };
 }
 
 module.exports = {

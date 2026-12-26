@@ -29,7 +29,8 @@ projects/call-assistant-g2/
 │   ├── src/cal-store.js          ← Calendar Tasks G2 이벤트·할 일·4분면·액션 큐 저장 (/tmp/cal-db.json)
 │   ├── src/g2-control-routes.js  ← G2 Control MacroDroid 웹훅 중계 라우터 (`/g2-control/*`, /tmp/g2-control.json)
 │   ├── src/dcast-routes.js       ← D-Cast G2 라우터 (`/dcast/*`, /tmp/dcast-db.json): 안경 질문 ↔ 공폰 D-Cast 답변
-│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio/cal-mount/g2-control/dcast)
+│   ├── src/pickle-routes.js      ← Pickle G2 단독 응답 라우터 (`/pickle/*`, /tmp/pickle-db.json): 태블릿·D-Cast 없이 서버가 Gemini로 바로 답변
+│   ├── test/                     ← node --test 단위 테스트 (store/ask/audio/server/quotes/nh-quotes/nh-portfolio/cal-mount/g2-control/dcast/pickle)
 │   ├── Dockerfile, .dockerignore, .env.example, render.yaml, package.json
 ├── even-g2-app/                  ← 이븐 G2 안경 앱 (TypeScript + Vite, package_id: com.leebyeongug.callsecretaryg2)
 │   ├── app.json                  ← Even Hub 매니페스트 (이름: Call Secretary G2)
@@ -85,6 +86,18 @@ MacroDroid 웹훅 파라미터는 기존 G2-Hub 웹(`lbw555-alt/G2-Hub docs/inde
 | `GET /dcast/state` | 헤더 인증, 선택 `?limit=10`(최대 30), `?questionId=q-1` | `{ ok: true, updatedAt, count, activeQuestionId, active, questions: [{ id, text, source, status, createdAt, updatedAt, deliveredAt, conclusion, conclusionAt, answers: [{ agentId, agentName, kind, text, createdAt, updatedAt }], notices: [{ text, createdAt }], noticeCount }] }` (최신 질문부터) |
 
 질문 `status`는 `pending`(안경이 올림) → `delivered`(공폰이 pop/ack) → `working`(답변·안내 도착) → `done`(결론 도착 또는 `final:true`) 또는 `error` 순으로 바뀝니다.
+
+**Pickle G2 단독 모드 (`/pickle/*`, 태블릿·D-Cast 없이 서버가 직접 답변)**: 안경 앱 `Pickle G2`(`projects/pickle-g2/even-g2-app`, v0.1.1 이상)가 쓰는 경로로, `/dcast/*`와 완전히 분리된 저장소(`/tmp/pickle-db.json`, `PICKLE_DB_PATH`로 변경 가능)와 라우터를 씁니다. 질문이 오면 다른 폴링 없이 서버가 즉시 답을 만듭니다: 서버 내부 저장소에 이미 있는 사용자 컨텍스트 — 구글 캘린더 일정·할 일(`/cal/state`의 `CalStore`, 오늘부터 45일 일정 + 미완료 할 일), NH투자증권 보유 종목(`/nh/portfolio`의 `PortfolioStore`), 최근 통화 요약(`/calls`의 `CallStore`, 최신 8건) — 를 요약해 오늘 날짜(Asia/Seoul)와 함께 `GEMINI_API_KEY`의 Gemini에 보내고, 안경 화면용 평문(마크다운 `**`·`##`·코드펜스 등 제거, 1,000자 이내) 답을 만들어 질문과 함께 저장합니다.
+
+| 경로 | 요청 | 응답 |
+| --- | --- | --- |
+| `POST /pickle/ask` | 헤더 인증, `{ text \| question, source? }` (최대 2,000자) | 질문 즉시 저장(`status: "working"`) → 답 생성 → `{ ok: true, questionId, question, text, answer, transcribed: false, source: "gemini" \| "fallback", model, contextSources }`. `question`은 `/pickle/state`와 같은 형식으로 `status: "done"`, `conclusion`·`answers[0].text`에 답이 들어 있음. `GEMINI_API_KEY`가 없으면 통화 기록 키워드 폴백(`source: "fallback"`), Gemini 호출 실패는 질문을 `status: "error"`(안내 `notices`)로 남기고 `502 answer_failed` |
+| `POST /pickle/ask-audio` | 헤더 인증, JSON `{ audioBase64, mimeType, format?, sampleRate?, source? }` 또는 바이너리 본문(WAV/WebM/PCM) | Gemini로 받아쓴(`transcribeWithGemini`) 질문을 바로 `/pickle/ask`와 같은 흐름으로 답변까지 만들고 `{ ok: true, transcribed: true, text, questionId, question, answer, source, model, mimeType, contextSources }`. `GEMINI_API_KEY` 없으면 `503 stt_unavailable`, 인식 실패 `502 stt_failed`, 답변 생성 실패 `502 answer_failed`(받아쓴 `text`·`questionId` 포함) |
+| `GET /pickle/state` | 헤더 인증, 선택 `?limit=15`(최대 30) | `{ ok: true, service, version, mode: "standalone", updatedAt, count, activeQuestionId, active, questions }` — `/dcast/state`와 같은 질문 형식(최신 질문부터) |
+| `DELETE /pickle/state` | 헤더 인증 | 저장된 질문·답변 기록을 모두 지우고 `{ ok: true, cleared }` (시험 후 정리용) |
+
+- 단독 모드 질문 `status`는 `working`(답 만드는 중) → `done`(답 도착) 또는 `error`(답 생성 실패)입니다. 서버가 답을 만들던 중 재시작되면 그 질문은 불러올 때 `error`로 바뀝니다.
+- 답변 프롬프트(`PICKLE_SYSTEM_PROMPT`)는 스마트 안경 화면을 전제로 “결론부터, 6줄·400자 이내 평문, 마크다운 금지, 오늘 날짜(Asia/Seoul) 기준 날짜 계산, 서버 데이터에 없는 내용은 지어내지 않기, 주식 현재가·수익률은 시세 데이터가 없으므로 모른다고 안내”를 지시합니다.
 
 - **최대 보관 건수**: 서버는 통화 기록을 5,000건까지 보관합니다(`store.js` `MAX_CALLS = 5000`, 넘으면 오래된 것부터 삭제). `POST /calls/sync` 본문 한도는 16 MB이고, processor는 3,000건 이상도 2 MB 이하 청크로 나눠 보냅니다.
 - **영속화**: `DB_PATH`(기본 `/tmp/calls-db.json`)에 원자적(임시 파일 → rename)으로 저장합니다. Render 무료 컨테이너는 재시작 시 `/tmp`가 비워지므로, processor가 실행될 때마다(신규 파일이 없어도) 전체 목록을 `/calls/sync`로 다시 밀어 넣어 복구합니다. 같은 `id`는 덮어쓰기(upsert)라 몇 번을 보내도 안전합니다.
@@ -147,7 +160,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 
 | 항목 | 결과 |
 |---|---|
-| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **71개 전체 통과** — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류, `/cal/*` 마운트(인증·sync·action·ack, 기존 라우트 유지) |
+| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **97개 전체 통과** (2026-12-26 `/pickle/*` 테스트 11개 추가) — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류, `/cal/*` 마운트(인증·sync·action·ack, 기존 라우트 유지) |
 | 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **49개 전체 통과** (5개 파일, v0.1.1) — 프로토콜 파서/설정 검증 8, 포맷/줄바꿈/페이지네이션 17(pretext 실측으로 모든 줄이 568px 안 1줄인지 검증), 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 14(목록·200건 확대·고정 음성 줄·흔들림 방지 캡처 레이어·중복 렌더 생략·상세 페이지 넘김·R1 길게 누르기 상세/답변에서 음성 질문·폰 마이크 폴백·로딩 화면 먼저 그리기·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`, 번들 120KB 유지 — pretext는 테스트 전용) |
 | `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.1.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.1.ehpk` |
