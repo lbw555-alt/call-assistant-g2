@@ -15,16 +15,31 @@
  * They are summarized into a compact context block, together with today's date
  * in Asia/Seoul, and passed to Gemini along with the question.
  *
- * Routes (all require `x-access-key: <ACCESS_KEY>` or `Authorization: Bearer <key>`):
+ * Routes (all require `x-access-key: <ACCESS_KEY>` or `Authorization: Bearer <key>`;
+ * `/pickle/photo` also accepts `?code=<ACCESS_KEY>` so a phone MacroDroid webhook can use it):
  *
  *   GET    /pickle/state?limit=15   recent questions with their answers (newest first, max 30)
  *   POST   /pickle/ask              { text | question, source? } -> answer generated + stored
  *   POST   /pickle/ask-audio        audio (base64 JSON or raw body) -> Gemini transcription
  *                                   -> answer generated + stored (one call, no polling)
+ *   GET    /pickle/photo?code=&path=  plain "1" when the phone should upload, else "0"
+ *   POST   /pickle/photo?code=&path=  image (binary or JSON { data, mimeType }) -> memory only, 5 min
  *   DELETE /pickle/state            clear the stored history (maintenance / test cleanup)
  *
+ * Photo / screen-capture matching for `/pickle/ask` and `/pickle/ask-audio`:
+ *   - A capture request ("캡처 봐 줘", "화면 봐", "스크린샷") opens a 2-minute
+ *     capture window (GET /pickle/photo answers "1" for screenshot paths only
+ *     while the window is open) and waits up to 45 s for the capture.
+ *   - A camera photo or screen capture posted within the last 5 minutes is kept
+ *     in memory (never written to disk) and attached as Gemini `inline_data`
+ *     when the question is a photo question or a short follow-up.
+ *   - A photo question ("이게 뭐야", "얼마야", "칼로리", "번역"…) with no photo
+ *     in memory waits up to 45 s for POST /pickle/photo to arrive.
+ *   - General questions (calendar / tasks / calls / stocks) are answered without
+ *     any photo, exactly as before.
+ *
  * State persists to /tmp/pickle-db.json (PICKLE_DB_PATH overrides; free Render
- * wipes /tmp on restart, which just clears old questions).
+ * wipes /tmp on restart, which just clears old questions). Photos are NOT persisted.
  */
 
 const fs = require('node:fs');
@@ -43,7 +58,7 @@ const {
 const { classifyQuadrant } = require('./cal-store');
 
 const SERVICE_NAME = 'pickle-g2-standalone';
-const SERVICE_VERSION = '0.1.0';
+const SERVICE_VERSION = '0.1.1';
 
 const MAX_JSON_BYTES = 256 * 1024;
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
@@ -54,6 +69,47 @@ const MAX_NOTICES = 10;
 const DEFAULT_STATE_LIMIT = 15;
 const MAX_STATE_LIMIT = 30;
 const STATUSES = ['working', 'done', 'error'];
+
+// Photo / screen capture (memory only, never written to disk).
+const PHOTO_TTL_MS = 5 * 60 * 1000;
+const CAPTURE_WINDOW_MS = 2 * 60 * 1000;
+const PHOTO_WAIT_MS = 45_000;
+const MAX_PHOTO_BYTES = 12 * 1024 * 1024;
+const MAX_PHOTO_JSON_BYTES = Math.ceil((MAX_PHOTO_BYTES * 4) / 3) + 1024 * 1024;
+const PHOTO_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif']);
+const SCREENSHOT_PATH_PATTERN = /(screenshot|스크린\s*샷|스크린샷|캡처|screen[\s_-]?capture)/i;
+const CAPTURE_WAIT_TIMEOUT_MESSAGE = '2분 안에 화면 캡처를 찍고 다시 물어보세요.';
+const PHOTO_WAIT_TIMEOUT_MESSAGE = '사진이 아직 안 올라왔어요. 폰으로 찍고 다시 물어보세요.';
+const SHORT_FOLLOWUP_MAX_CHARS = 30;
+const NON_PHOTO_KEYWORDS =
+  /(일정|할\s*일|할일|캘린더|약속|스케줄|통화|주식|주가|시세|포트폴리오|계좌|수익률|배당|환율|날씨|뉴스|항공|비행기|예약|메일|이메일|알림|타이머|알람)/;
+const CAPTURE_REQUEST_PATTERNS = [
+  /(스크린\s*샷|스크린샷|캡처|screen[\s_-]?capture|screenshot)/i,
+  /화면\s*(봐|보여|보고|확인|읽)/,
+];
+const CAPTURE_VERB_PATTERN = /(봐|보여|보고|확인|읽|어때|설명|알려|줘|해)/;
+const PHOTO_QUESTION_PATTERNS = [
+  /이게\s*뭐/,
+  /이거\s*뭐/,
+  /이것\s*뭐/,
+  /저거\s*뭐/,
+  /요거\s*뭐/,
+  /사진/,
+  /찍었/,
+  /찍어\s*(줘|봐|서|놓)/,
+  /올렸/,
+  /올려\s*(줘|봐|서|놓)?/,
+  /문제\s*(를\s*)?(풀|풀어|답|해결)/,
+  /이\s*문제/,
+  /얼마/,
+  /칼로리/,
+  /번역/,
+  /무슨\s*(글|내용|거|것|문자|물건)/,
+  /읽어\s*(줘|봐)/,
+  /(글씨|간판|영수증|메뉴판|라벨|표지)/,
+  /뭐라고\s*써/,
+  /뭔지/,
+];
 
 const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
 const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
@@ -79,7 +135,8 @@ const PICKLE_SYSTEM_PROMPT =
   '4. [오늘]의 날짜·시각(Asia/Seoul)을 기준으로 오늘·내일·요일·날짜를 계산합니다.\n' +
   '5. 일정·할 일·통화·보유 주식처럼 사용자 데이터에 관한 질문은 아래 [사용자 데이터]만 근거로 답합니다. 데이터에 없으면 지어내지 말고 "확인된 내용이 없어요"처럼 짧게 말합니다. 일반 상식·추천 질문은 아는 대로 짧게 답합니다.\n' +
   '6. 주식 보유 데이터에는 현재 시세가 없으므로 현재가·평가금액·수익률은 알 수 없다고 안내하고, 보유 수량·평균단가·예수금만 답합니다.\n' +
-  '7. 통화 데이터는 요약만 있으므로 요약에 없는 통화 세부 내용은 없다고 말합니다.';
+  '7. 통화 데이터는 요약만 있으므로 요약에 없는 통화 세부 내용은 없다고 말합니다.\n' +
+  '8. 이미지(사진·폰 화면 캡처)가 함께 첨부되면 그 이미지를 눈앞 장면(또는 폰 화면 캡처)으로 보고 질문에 답합니다. 이미지 속 글자를 읽거나 물건·상황을 설명하고, 이미지에 보이지 않는 내용은 지어내지 않습니다.';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
@@ -197,6 +254,65 @@ function cleanAnswerForGlasses(raw) {
   text = text.replace(/[ \t]+\n/g, '\n');
   text = text.replace(/\n{3,}/g, '\n\n');
   return text.trim();
+}
+
+// ------------------------------------------------------------------ photo / capture classification
+
+function normalizeQuestionText(text) {
+  return String(text ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/** True when the file path looks like a screen capture (never a camera photo). */
+function isScreenshotPath(photoPath) {
+  return SCREENSHOT_PATH_PATTERN.test(String(photoPath ?? ''));
+}
+
+/** "캡처 봐 줘", "화면 봐", "스크린샷" — a request to look at a fresh phone screen capture. */
+function isCaptureRequest(text) {
+  const q = normalizeQuestionText(text);
+  if (!q) return false;
+  if (/^(스크린\s*샷|스크린샷|캡처|screenshot|screen[\s_-]?capture)[\s!?~.요좀]*$/i.test(q)) return true;
+  if (CAPTURE_REQUEST_PATTERNS[0].test(q) && CAPTURE_VERB_PATTERN.test(q)) return true;
+  return CAPTURE_REQUEST_PATTERNS[1].test(q);
+}
+
+/** "이게 뭐야", "얼마야", "칼로리", "번역" — a question that expects a photo. */
+function isPhotoQuestion(text) {
+  const q = normalizeQuestionText(text);
+  if (!q) return false;
+  return PHOTO_QUESTION_PATTERNS.some((re) => re.test(q));
+}
+
+/**
+ * A short follow-up ("얼마야?", "칼로리는?", "더 자세히") that refers back to the
+ * photo already in memory, unless it clearly asks about calendar / calls / stocks.
+ */
+function isShortPhotoFollowUp(text) {
+  const q = normalizeQuestionText(text);
+  if (!q) return false;
+  if (NON_PHOTO_KEYWORDS.test(q)) return false;
+  return q.replace(/\s+/g, '').length <= SHORT_FOLLOWUP_MAX_CHARS;
+}
+
+function normalizeImageMime(value) {
+  const m = String(value ?? '').trim().toLowerCase();
+  if (!m) return '';
+  if (m === 'image/jpg' || m === 'image/pjpeg') return 'image/jpeg';
+  if (m === 'image/x-png') return 'image/png';
+  return PHOTO_MIME_TYPES.has(m) ? m : '';
+}
+
+/** Detect the image type from magic bytes when the declared type is generic. */
+function sniffImageMime(buffer) {
+  if (!buffer || buffer.length < 12) return '';
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+  if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
+  if (buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  if (buffer.toString('ascii', 4, 8) === 'ftyp') {
+    const brand = buffer.toString('ascii', 8, 12);
+    if (['heic', 'heix', 'hevc', 'heim', 'heis', 'mif1', 'msf1', 'heif'].includes(brand)) return 'image/heic';
+  }
+  return '';
 }
 
 // ------------------------------------------------------------------ context building
@@ -439,14 +555,25 @@ function buildUserContext({ calStore, callStore, portfolioStore, now } = {}, now
   return { today: today.label, todayYmd: today.ymd, text, sources };
 }
 
-function buildAnswerPrompt(question, context) {
-  return `[오늘] ${context.today} (Asia/Seoul)\n\n[사용자 데이터]\n${context.text}\n\n질문: ${question}`;
+const PHOTO_PROMPT_NOTE =
+  '[첨부 사진] 함께 첨부한 이미지는 사용자가 방금 폰으로 찍어 보낸 사진(또는 폰 화면 캡처)입니다. ' +
+  '이 이미지를 눈앞 장면(폰 화면 캡처라면 폰 화면)으로 보고 질문에 답하세요. ' +
+  '이전에 사진을 볼 수 없다고 답했더라도 지금은 사진이 첨부되었습니다. ' +
+  '앞서 부탁한 일이 있으면 이 사진으로 처리하세요.';
+
+function buildAnswerPrompt(question, context, photo = null) {
+  const photoPart = photo ? `\n\n${PHOTO_PROMPT_NOTE}` : '';
+  return `[오늘] ${context.today} (Asia/Seoul)\n\n[사용자 데이터]\n${context.text}${photoPart}\n\n질문: ${question}`;
 }
 
-async function generatePickleAnswer({ apiKey, model, question, context, fetchImpl = fetch, timeoutMs = 45_000 }) {
+async function generatePickleAnswer({ apiKey, model, question, context, photo = null, fetchImpl = fetch, timeoutMs = 45_000 }) {
+  const parts = [{ text: buildAnswerPrompt(question, context, photo) }];
+  if (photo && photo.dataBase64) {
+    parts.push({ inline_data: { mime_type: photo.mimeType || 'image/jpeg', data: photo.dataBase64 } });
+  }
   const body = {
     system_instruction: { parts: [{ text: PICKLE_SYSTEM_PROMPT }] },
-    contents: [{ role: 'user', parts: [{ text: buildAnswerPrompt(question, context) }] }],
+    contents: [{ role: 'user', parts }],
     generationConfig: { temperature: 0.3, maxOutputTokens: 1024 },
   };
   const data = await geminiGenerate({ apiKey, model, body, fetchImpl, timeoutMs });
@@ -515,6 +642,7 @@ function sanitizeQuestion(raw) {
     deliveredAt: Number.isFinite(Number(raw.deliveredAt)) && Number(raw.deliveredAt) > 0 ? Number(raw.deliveredAt) : null,
     conclusion: clip(str(raw.conclusion), MAX_ANSWER_CHARS),
     conclusionAt: Number.isFinite(Number(raw.conclusionAt)) && Number(raw.conclusionAt) > 0 ? Number(raw.conclusionAt) : null,
+    hasPhoto: raw.hasPhoto === true,
     answers,
     notices: notices.slice(-MAX_NOTICES),
   };
@@ -588,6 +716,7 @@ class PickleStore {
       deliveredAt: q.deliveredAt,
       conclusion: q.conclusion,
       conclusionAt: q.conclusionAt,
+      hasPhoto: q.hasPhoto === true,
       answers: q.answers.map((a) => ({ ...a })),
       notices: q.notices.slice(-10).map((n) => ({ ...n })),
       noticeCount: q.notices.length,
@@ -619,6 +748,7 @@ class PickleStore {
       deliveredAt: t,
       conclusion: '',
       conclusionAt: null,
+      hasPhoto: false,
       answers: [],
       notices: [],
     };
@@ -629,7 +759,7 @@ class PickleStore {
     return { ok: true, question: PickleStore.snapshotQuestion(q) };
   }
 
-  finishAnswer(id, { answer }) {
+  finishAnswer(id, { answer, hasPhoto = false }) {
     const q = this.find(id);
     if (!q) return null;
     const t = this.now();
@@ -637,6 +767,7 @@ class PickleStore {
     q.status = 'done';
     q.conclusion = text;
     q.conclusionAt = t;
+    q.hasPhoto = hasPhoto === true;
     q.answers = [
       {
         id: `a-${q.id}-1`,
@@ -709,6 +840,9 @@ function createPickleRoutes(options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const audioTimeoutMs = Number.isFinite(options.audioTimeoutMs) ? options.audioTimeoutMs : 60_000;
   const answerTimeoutMs = Number.isFinite(options.answerTimeoutMs) ? options.answerTimeoutMs : 45_000;
+  const photoTtlMs = Number.isFinite(options.photoTtlMs) ? options.photoTtlMs : PHOTO_TTL_MS;
+  const captureWindowMs = Number.isFinite(options.captureWindowMs) ? options.captureWindowMs : CAPTURE_WINDOW_MS;
+  const photoWaitMs = Number.isFinite(options.photoWaitMs) ? options.photoWaitMs : PHOTO_WAIT_MS;
   const authenticate =
     typeof options.authenticate === 'function' ? options.authenticate : (req) => defaultAuthenticate(req, accessKey);
   const store =
@@ -721,6 +855,186 @@ function createPickleRoutes(options = {}) {
   const callStore = options.callStore || null;
   const portfolioStore = options.portfolioStore || null;
 
+  // ------------------------------------------------------------------ photo state (memory only)
+
+  // The latest photo / screen capture posted by the phone. Never written to disk;
+  // dropped after `photoTtlMs` (5 minutes).
+  let currentPhoto = null;
+  // Until when GET /pickle/photo accepts screen-capture paths (set by a capture request).
+  let captureWindowUntil = 0;
+  // Pending ask requests waiting for a POST /pickle/photo to arrive.
+  const photoWaiters = new Set();
+
+  function validPhoto({ screenshotOnly = false, maxAgeMs = photoTtlMs } = {}) {
+    const p = currentPhoto;
+    if (!p) return null;
+    const age = now() - p.capturedAt;
+    if (!Number.isFinite(age) || age < 0 || age > maxAgeMs) return null;
+    if (screenshotOnly && !p.isScreenshot) return null;
+    return p;
+  }
+
+  function waitForPhoto(timeoutMs) {
+    return new Promise((resolve) => {
+      const waiter = { resolve: null, timer: null };
+      const finish = (value) => {
+        if (waiter.timer) clearTimeout(waiter.timer);
+        waiter.timer = null;
+        photoWaiters.delete(waiter);
+        resolve(value);
+      };
+      waiter.resolve = finish;
+      waiter.timer = setTimeout(() => finish(null), Math.max(0, timeoutMs));
+      if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+      photoWaiters.add(waiter);
+    });
+  }
+
+  function storePhoto({ dataBase64, mimeType, isScreenshot, photoPath }) {
+    const capturedAt = now();
+    const saved = { dataBase64, mimeType, capturedAt, isScreenshot: isScreenshot === true, path: photoPath || '' };
+    currentPhoto = saved;
+    for (const waiter of [...photoWaiters]) waiter.resolve(saved);
+    return saved;
+  }
+
+  /**
+   * Decide whether this question should carry a photo and wait for one when needed.
+   * Returns { photo, timeoutMessage? }.
+   */
+  async function resolvePhotoForQuestion(questionText) {
+    if (!geminiApiKey) return { photo: null };
+    if (isCaptureRequest(questionText)) {
+      captureWindowUntil = now() + captureWindowMs;
+      const recentShot = validPhoto({ screenshotOnly: true, maxAgeMs: captureWindowMs });
+      if (recentShot) return { photo: recentShot };
+      const arrived = await waitForPhoto(photoWaitMs);
+      if (arrived) return { photo: arrived };
+      return { photo: null, timeoutMessage: CAPTURE_WAIT_TIMEOUT_MESSAGE };
+    }
+    const recent = validPhoto({ screenshotOnly: false, maxAgeMs: photoTtlMs });
+    if (recent && (isPhotoQuestion(questionText) || isShortPhotoFollowUp(questionText))) {
+      return { photo: recent };
+    }
+    if (!recent && isPhotoQuestion(questionText)) {
+      const arrived = await waitForPhoto(photoWaitMs);
+      if (arrived) return { photo: arrived };
+      return { photo: null, timeoutMessage: PHOTO_WAIT_TIMEOUT_MESSAGE };
+    }
+    return { photo: null };
+  }
+
+  function authenticatePhoto(req, url) {
+    if (!accessKey) return true;
+    const code = url.searchParams.get('code');
+    if (timingSafeKeyEquals(code || '', accessKey)) return true;
+    const header = req.headers['x-access-key'];
+    const provided = Array.isArray(header) ? header[0] : header;
+    if (timingSafeKeyEquals(provided, accessKey)) return true;
+    const auth = req.headers.authorization;
+    if (typeof auth === 'string' && /^Bearer\s+/i.test(auth)) {
+      return timingSafeKeyEquals(auth.replace(/^Bearer\s+/i, '').trim(), accessKey);
+    }
+    return false;
+  }
+
+  function sendText(res, status, text) {
+    if (res.writableEnded) return;
+    res.writeHead(status, {
+      ...CORS_HEADERS,
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Length': Buffer.byteLength(text),
+      'Cache-Control': 'no-store',
+    });
+    res.end(text);
+  }
+
+  function handlePhotoGet(res, url) {
+    const photoPath = url.searchParams.get('path') || '';
+    if (!isScreenshotPath(photoPath)) {
+      sendText(res, 200, '1');
+      return;
+    }
+    // Screen captures are only accepted while a capture request opened the window
+    // (2 minutes), so bank / messenger screens are never uploaded unasked.
+    sendText(res, 200, captureWindowUntil > now() ? '1' : '0');
+  }
+
+  async function handlePhotoPost(req, res, url) {
+    const photoPath = url.searchParams.get('path') || '';
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    const isJson = contentType === 'application/json';
+    const rawBody = await readBody(req, isJson ? MAX_PHOTO_JSON_BYTES : MAX_PHOTO_BYTES);
+    if (!rawBody || rawBody.length === 0) {
+      sendJson(res, 400, { ok: false, error: 'photo_required', message: '사진 데이터가 비어 있습니다.' });
+      return;
+    }
+    let buffer = null;
+    let mimeType = '';
+    if (isJson) {
+      const body = parseJsonBuffer(rawBody);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        sendJson(res, 400, { ok: false, error: 'invalid_body' });
+        return;
+      }
+      const rawData = str(body.data) || str(body.imageBase64) || str(body.photoBase64);
+      const dataUrl = /^data:([^;,]+);base64,([\s\S]*)$/i.exec(rawData);
+      const base64 = (dataUrl ? dataUrl[2] : rawData).replace(/\s+/g, '');
+      if (!base64) {
+        sendJson(res, 400, { ok: false, error: 'photo_required', message: '사진 데이터가 비어 있습니다.' });
+        return;
+      }
+      const declared = normalizeImageMime(dataUrl ? dataUrl[1] : body.mimeType ?? body.mime_type);
+      const declaredRaw = str(body.mimeType ?? body.mime_type);
+      if (declaredRaw && !declared && !dataUrl) {
+        sendJson(res, 415, { ok: false, error: 'unsupported_media_type', message: 'JPEG·PNG·WebP·HEIC 이미지만 받습니다.' });
+        return;
+      }
+      buffer = Buffer.from(base64, 'base64');
+      if (buffer.length === 0) {
+        sendJson(res, 400, { ok: false, error: 'invalid_photo', message: '사진 데이터를 해석할 수 없습니다.' });
+        return;
+      }
+      mimeType = declared;
+      if (!mimeType) mimeType = sniffImageMime(buffer);
+      if (!mimeType) {
+        sendJson(res, 415, { ok: false, error: 'unsupported_media_type', message: 'JPEG·PNG·WebP·HEIC 이미지만 받습니다.' });
+        return;
+      }
+    } else {
+      buffer = rawBody;
+      mimeType = normalizeImageMime(contentType);
+      if (!mimeType) {
+        if (contentType.startsWith('image/')) {
+          sendJson(res, 415, { ok: false, error: 'unsupported_media_type', message: 'JPEG·PNG·WebP·HEIC 이미지만 받습니다.' });
+          return;
+        }
+        mimeType = sniffImageMime(buffer);
+      }
+      if (!mimeType) {
+        sendJson(res, 415, { ok: false, error: 'unsupported_media_type', message: 'JPEG·PNG·WebP·HEIC 이미지만 받습니다.' });
+        return;
+      }
+    }
+    if (buffer.length > MAX_PHOTO_BYTES) {
+      sendJson(res, 413, { ok: false, error: 'payload_too_large', message: '사진은 12MB까지 보낼 수 있습니다.' });
+      return;
+    }
+    const saved = storePhoto({
+      dataBase64: buffer.toString('base64'),
+      mimeType,
+      isScreenshot: isScreenshotPath(photoPath),
+      photoPath,
+    });
+    sendJson(res, 200, {
+      ok: true,
+      mimeType: saved.mimeType,
+      bytes: buffer.length,
+      capturedAt: saved.capturedAt,
+      isScreenshot: saved.isScreenshot,
+    });
+  }
+
   function handleOptions(res) {
     res.writeHead(204, CORS_HEADERS);
     res.end();
@@ -730,7 +1044,11 @@ function createPickleRoutes(options = {}) {
    * Generate the answer for a question already stored as 'working'.
    * Returns { ok: true, question, answer, source } or { ok: false, question, message, detail }.
    */
-  async function answerStoredQuestion(questionId, questionText) {
+  async function answerStoredQuestion(questionId, questionText, { photo = null, timeoutMessage = '' } = {}) {
+    if (timeoutMessage) {
+      const question = store.finishAnswer(questionId, { answer: timeoutMessage, hasPhoto: false });
+      return { ok: true, question, answer: timeoutMessage, source: 'timeout', hasPhoto: false, contextSources: [] };
+    }
     const context = buildUserContext({ calStore, callStore, portfolioStore }, now());
     if (geminiApiKey) {
       try {
@@ -739,11 +1057,12 @@ function createPickleRoutes(options = {}) {
           model,
           question: questionText,
           context,
+          photo,
           fetchImpl,
           timeoutMs: answerTimeoutMs,
         });
-        const question = store.finishAnswer(questionId, { answer });
-        return { ok: true, question, answer, source: 'gemini', contextSources: context.sources };
+        const question = store.finishAnswer(questionId, { answer, hasPhoto: Boolean(photo) });
+        return { ok: true, question, answer, source: 'gemini', hasPhoto: Boolean(photo), contextSources: context.sources };
       } catch (err) {
         const detail = err && err.message ? err.message : 'gemini_error';
         const question = store.failAnswer(questionId, { message: `Gemini 호출 실패: ${detail}` });
@@ -761,8 +1080,8 @@ function createPickleRoutes(options = {}) {
     // same fallback as POST /ask.
     const calls = callStore && typeof callStore.list === 'function' ? callStore.list() : [];
     const result = fallbackAnswer(calls, questionText);
-    const question = store.finishAnswer(questionId, { answer: result.answer });
-    return { ok: true, question, answer: result.answer, source: 'fallback', contextSources: context.sources };
+    const question = store.finishAnswer(questionId, { answer: result.answer, hasPhoto: false });
+    return { ok: true, question, answer: result.answer, source: 'fallback', hasPhoto: false, contextSources: context.sources };
   }
 
   async function handleAsk(req, res) {
@@ -786,7 +1105,8 @@ function createPickleRoutes(options = {}) {
       return;
     }
     const questionId = created.question.id;
-    const result = await answerStoredQuestion(questionId, created.question.text);
+    const decision = await resolvePhotoForQuestion(created.question.text);
+    const result = await answerStoredQuestion(questionId, created.question.text, decision);
     if (!result.ok) {
       sendJson(res, result.status || 502, {
         ok: false,
@@ -806,6 +1126,7 @@ function createPickleRoutes(options = {}) {
       answer: result.answer,
       transcribed: false,
       source: result.source,
+      hasPhoto: result.hasPhoto === true,
       model,
       contextSources: result.contextSources,
     });
@@ -867,7 +1188,8 @@ function createPickleRoutes(options = {}) {
       return;
     }
     const questionId = created.question.id;
-    const result = await answerStoredQuestion(questionId, created.question.text);
+    const decision = await resolvePhotoForQuestion(created.question.text);
+    const result = await answerStoredQuestion(questionId, created.question.text, decision);
     if (!result.ok) {
       sendJson(res, result.status || 502, {
         ok: false,
@@ -889,6 +1211,7 @@ function createPickleRoutes(options = {}) {
       question: result.question,
       answer: result.answer,
       source: result.source,
+      hasPhoto: result.hasPhoto === true,
       model,
       mimeType: prepared.mimeType,
       contextSources: result.contextSources,
@@ -911,6 +1234,25 @@ function createPickleRoutes(options = {}) {
     }
 
     try {
+      if (pathname === '/pickle/photo') {
+        // `?code=<ACCESS_KEY>` is accepted for phone MacroDroid webhooks that
+        // cannot set custom headers.
+        if (!authenticatePhoto(req, url)) {
+          sendJson(res, 401, { ok: false, error: 'unauthorized', message: '액세스 키가 올바르지 않습니다.' });
+          return true;
+        }
+        if (req.method === 'GET') {
+          handlePhotoGet(res, url);
+          return true;
+        }
+        if (req.method === 'POST') {
+          await handlePhotoPost(req, res, url);
+          return true;
+        }
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' });
+        return true;
+      }
+
       if (!authenticate(req)) {
         sendJson(res, 401, { ok: false, error: 'unauthorized', message: '액세스 키가 올바르지 않습니다.' });
         return true;
@@ -990,4 +1332,15 @@ module.exports = {
   MAX_STATE_LIMIT,
   SERVICE_NAME,
   SERVICE_VERSION,
+  PHOTO_TTL_MS,
+  CAPTURE_WINDOW_MS,
+  PHOTO_WAIT_MS,
+  MAX_PHOTO_BYTES,
+  CAPTURE_WAIT_TIMEOUT_MESSAGE,
+  PHOTO_WAIT_TIMEOUT_MESSAGE,
+  isScreenshotPath,
+  isCaptureRequest,
+  isPhotoQuestion,
+  isShortPhotoFollowUp,
+  sniffImageMime,
 };

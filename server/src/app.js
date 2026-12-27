@@ -25,7 +25,7 @@
  *   /pickle/*          auth    Pickle G2 standalone routes mounted from ./pickle-routes.js —
  *                              answers on the server itself (no tablet / D-Cast polling)
  *                              (GET /pickle/state, POST /pickle/ask, POST /pickle/ask-audio,
- *                               DELETE /pickle/state)
+ *                               GET/POST /pickle/photo (?code= or header), DELETE /pickle/state)
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -225,6 +225,9 @@ function createApp(options = {}) {
       fetchImpl: options.pickleFetchImpl || fetchImpl,
       audioTimeoutMs: options.pickleAudioTimeoutMs,
       answerTimeoutMs: options.pickleAnswerTimeoutMs,
+      photoTtlMs: options.picklePhotoTtlMs,
+      captureWindowMs: options.pickleCaptureWindowMs,
+      photoWaitMs: options.picklePhotoWaitMs,
       calStore: calRoutes.store,
       callStore: store,
       portfolioStore,

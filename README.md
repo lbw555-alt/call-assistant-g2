@@ -87,13 +87,23 @@ MacroDroid 웹훅 파라미터는 기존 G2-Hub 웹(`lbw555-alt/G2-Hub docs/inde
 
 질문 `status`는 `pending`(안경이 올림) → `delivered`(공폰이 pop/ack) → `working`(답변·안내 도착) → `done`(결론 도착 또는 `final:true`) 또는 `error` 순으로 바뀝니다.
 
-**Pickle G2 단독 모드 (`/pickle/*`, 태블릿·D-Cast 없이 서버가 직접 답변)**: 안경 앱 `Pickle G2`(`projects/pickle-g2/even-g2-app`, v0.1.1 이상)가 쓰는 경로로, `/dcast/*`와 완전히 분리된 저장소(`/tmp/pickle-db.json`, `PICKLE_DB_PATH`로 변경 가능)와 라우터를 씁니다. 질문이 오면 다른 폴링 없이 서버가 즉시 답을 만듭니다: 서버 내부 저장소에 이미 있는 사용자 컨텍스트 — 구글 캘린더 일정·할 일(`/cal/state`의 `CalStore`, 오늘부터 45일 일정 + 미완료 할 일), NH투자증권 보유 종목(`/nh/portfolio`의 `PortfolioStore`), 최근 통화 요약(`/calls`의 `CallStore`, 최신 8건) — 를 요약해 오늘 날짜(Asia/Seoul)와 함께 `GEMINI_API_KEY`의 Gemini에 보내고, 안경 화면용 평문(마크다운 `**`·`##`·코드펜스 등 제거, 1,000자 이내) 답을 만들어 질문과 함께 저장합니다.
+**Pickle G2 단독 모드 (`/pickle/*`, 태블릿·D-Cast 없이 서버가 직접 답변)**: 안경 앱 `Pickle G2`(`projects/pickle-g2/even-g2-app`, v0.1.1 이상, 사진·캡처 기능은 v0.1.3 이상)가 쓰는 경로로, `/dcast/*`와 완전히 분리된 저장소(`/tmp/pickle-db.json`, `PICKLE_DB_PATH`로 변경 가능)와 라우터를 씁니다. 질문이 오면 다른 폴링 없이 서버가 즉시 답을 만듭니다: 서버 내부 저장소에 이미 있는 사용자 컨텍스트 — 구글 캘린더 일정·할 일(`/cal/state`의 `CalStore`, 오늘부터 45일 일정 + 미완료 할 일), NH투자증권 보유 종목(`/nh/portfolio`의 `PortfolioStore`), 최근 통화 요약(`/calls`의 `CallStore`, 최신 8건) — 를 요약해 오늘 날짜(Asia/Seoul)와 함께 `GEMINI_API_KEY`의 Gemini에 보내고, 안경 화면용 평문(마크다운 `**`·`##`·코드펜스 등 제거, 1,000자 이내) 답을 만들어 질문과 함께 저장합니다.
+
+**사진·화면 캡처 질문 (v0.1.3)**: 안경에 카메라가 없으므로 폰 MacroDroid가 사진을 서버로 올리면 서버가 메모리에만 5분(`PHOTO_TTL_MS`) 보관하며 Gemini 멀티모달(`inline_data`)로 함께 봅니다. 파일로는 저장하지 않습니다.
+
+- **MacroDroid 설정**: 트리거 `사진 촬영` → 동작 `HTTP 요청 GET https://call-assistant-g2-relay.onrender.com/pickle/photo?code=call-assistant-g2&path={photo_file_path}` (응답을 변수에 담고 “완료 시까지 다음 동작으로 진행하지 않음” 체크) → 조건 응답 = `1` → 동작 `HTTP 요청 POST` 같은 주소, 본문 `file://{photo_file_path}`, 형식 `image/jpeg`(반드시 END IF 안쪽).
+- **GET `/pickle/photo?code=<ACCESS_KEY>&path=<경로>`**: 인증은 쿼리 `code` 또는 헤더 `x-access-key`/`Authorization: Bearer`(불일치 `401`). `path`에 `screenshot`·`스크린샷`·`캡처`·`screen_capture`(대소문자 무시)가 들어 있으면 최근 2분 안에 “캡처 봐 줘” 등으로 열린 캡처 창(`captureWindowUntil > now`)이 있을 때만 평문 `1`, 아니면 `0`. 일반 카메라 사진이거나 `path`가 비면 항상 `1`.
+- **POST `/pickle/photo?code=<ACCESS_KEY>&path=<경로>`**: 같은 인증. 본문은 바이너리 이미지(`image/jpeg`·`image/png`·`image/webp`·`image/heic`, 최대 12MB) 또는 JSON `{ data, mimeType }`(base64, `data:` URL 허용). 메모리에 5분 보관(`capturedAt`, `isScreenshot`), 대기 중인 질문이 있으면 즉시 전달. 지원하지 않는 형식 `415`, 빈 본문 `400`, 용량 초과 `413`.
+- **질문 매칭** (`/pickle/ask`, `/pickle/ask-audio` 공통): ① 캡처 요청(`캡처 봐`, `화면 봐`, `스크린샷` 등) → 2분 캡처 창을 열고 최근 2분 내 스크린샷이 있으면 즉시, 없으면 최대 45초 대기 후 도착하면 Gemini 호출, 미도착 시 `"2분 안에 화면 캡처를 찍고 다시 물어보세요."` ② 메모리에 5분 이내 사진이 있고 사진 질문이거나 일정·통화·주식 키워드가 없는 짧은 이어 묻기면 그 사진을 첨부 ③ 사진이 없는데 사진 질문(`이게 뭐`, `이거 뭐`, `사진`, `찍었`, `올렸`, `문제 풀`, `얼마`, `칼로리`, `번역` 등)이면 최대 45초 대기 후 도착 시 답변, 미도착 시 `"사진이 아직 안 올라왔어요. 폰으로 찍고 다시 물어보세요."` ④ 일반 질문은 사진 없이 기존대로. 대기 결과 안내 답변은 `source: "timeout"`.
+- `/pickle/state`의 각 질문과 `/pickle/ask`·`/pickle/ask-audio` 응답에는 `hasPhoto: boolean`(그 답변에 사진을 썼는지)이 포함됩니다.
 
 | 경로 | 요청 | 응답 |
 | --- | --- | --- |
 | `POST /pickle/ask` | 헤더 인증, `{ text \| question, source? }` (최대 2,000자) | 질문 즉시 저장(`status: "working"`) → 답 생성 → `{ ok: true, questionId, question, text, answer, transcribed: false, source: "gemini" \| "fallback", model, contextSources }`. `question`은 `/pickle/state`와 같은 형식으로 `status: "done"`, `conclusion`·`answers[0].text`에 답이 들어 있음. `GEMINI_API_KEY`가 없으면 통화 기록 키워드 폴백(`source: "fallback"`), Gemini 호출 실패는 질문을 `status: "error"`(안내 `notices`)로 남기고 `502 answer_failed` |
 | `POST /pickle/ask-audio` | 헤더 인증, JSON `{ audioBase64, mimeType, format?, sampleRate?, source? }` 또는 바이너리 본문(WAV/WebM/PCM) | Gemini로 받아쓴(`transcribeWithGemini`) 질문을 바로 `/pickle/ask`와 같은 흐름으로 답변까지 만들고 `{ ok: true, transcribed: true, text, questionId, question, answer, source, model, mimeType, contextSources }`. `GEMINI_API_KEY` 없으면 `503 stt_unavailable`, 인식 실패 `502 stt_failed`, 답변 생성 실패 `502 answer_failed`(받아쓴 `text`·`questionId` 포함) |
-| `GET /pickle/state` | 헤더 인증, 선택 `?limit=15`(최대 30) | `{ ok: true, service, version, mode: "standalone", updatedAt, count, activeQuestionId, active, questions }` — `/dcast/state`와 같은 질문 형식(최신 질문부터) |
+| `GET /pickle/state` | 헤더 인증, 선택 `?limit=15`(최대 30) | `{ ok: true, service, version, mode: "standalone", updatedAt, count, activeQuestionId, active, questions }` — `/dcast/state`와 같은 질문 형식(최신 질문부터), 각 질문에 `hasPhoto` |
+| `GET /pickle/photo` | 쿼리 `code` 또는 헤더 인증, `?path=<파일 경로>` | 평문 `1`(지금 올려도 됨) 또는 `0`(스크린샷 경로인데 캡처 창이 닫혀 있음) |
+| `POST /pickle/photo` | 쿼리 `code` 또는 헤더 인증, `?path=<파일 경로>`, 바이너리 이미지 또는 JSON `{ data, mimeType }` | `{ ok: true, mimeType, bytes, capturedAt, isScreenshot }` — 메모리 5분 보관, 대기 중인 질문 즉시 깨움 |
 | `DELETE /pickle/state` | 헤더 인증 | 저장된 질문·답변 기록을 모두 지우고 `{ ok: true, cleared }` (시험 후 정리용) |
 
 - 단독 모드 질문 `status`는 `working`(답 만드는 중) → `done`(답 도착) 또는 `error`(답 생성 실패)입니다. 서버가 답을 만들던 중 재시작되면 그 질문은 불러올 때 `error`로 바뀝니다.
@@ -160,7 +170,7 @@ python3 projects/call-assistant-g2/processor/process_calls.py
 
 | 항목 | 결과 |
 |---|---|
-| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **97개 전체 통과** (2026-12-26 `/pickle/*` 테스트 11개 추가) — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류, `/cal/*` 마운트(인증·sync·action·ack, 기존 라우트 유지) |
+| 서버 테스트 (`cd server && node --test test/*.test.js`, node:test) | **108개 전체 통과** (2026-12-27 사진·캡처 테스트 11개 추가) — 정규화·upsert 멱등성·파일 영속화/손상 복구, 키워드 폴백·컨텍스트 한도·Gemini 요청/응답 목 모킹, PCM→WAV, HTTP `/health`·인증(401)·`/calls`·`/calls/sync`·`/ask`·`/ask-audio`·404/405/413/CORS·재시작 후 유지, `/nh/quotes` 시세, `/nh/portfolio` 기본값·인증 저장·디스크 재시작 복구·검증 오류, `/cal/*` 마운트(인증·sync·action·ack, 기존 라우트 유지), `/pickle/*` 단독 답변·사진 매칭(캡처 창·45초 대기·5분 보관·hasPhoto) |
 | 안경 앱 테스트 (`cd even-g2-app && npm test`, vitest) | **49개 전체 통과** (5개 파일, v0.1.1) — 프로토콜 파서/설정 검증 8, 포맷/줄바꿈/페이지네이션 17(pretext 실측으로 모든 줄이 568px 안 1줄인지 검증), 오디오 6, API 클라이언트(실제 서버와 e2e) 4, `CallAssistantController` e2e 14(목록·200건 확대·고정 음성 줄·흔들림 방지 캡처 레이어·중복 렌더 생략·상세 페이지 넘김·R1 길게 누르기 상세/답변에서 음성 질문·폰 마이크 폴백·로딩 화면 먼저 그리기·미연결 오류 화면) |
 | 안경 앱 빌드 (`npm run build`) | **성공** (`tsc --noEmit` + `vite build`, 번들 120KB 유지 — pretext는 테스트 전용) |
 | `.ehpk` 패키징 (`npx evenhub pack app.json dist -o ../../../downloads/call-secretary-g2-v0.1.1.ehpk`) | **성공** — `downloads/call-secretary-g2-v0.1.1.ehpk` |
