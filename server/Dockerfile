@@ -5,6 +5,7 @@ WORKDIR /app
 
 COPY package.json ./
 COPY src ./src
+COPY public ./public
 
 # No npm dependencies: Node built-in http/fetch only.
 USER node

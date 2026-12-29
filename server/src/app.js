@@ -26,6 +26,10 @@
  *                              answers on the server itself (no tablet / D-Cast polling)
  *                              (GET /pickle/state, POST /pickle/ask, POST /pickle/ask-audio,
  *                               GET/POST /pickle/photo (?code= or header), DELETE /pickle/state)
+ *   /suite/*           mixed   G2 Suite (Live AI 통화·통역 + 실전형 회의록 + 모바일 웹 대시보드)
+ *                              mounted from ./suite-routes.js. `/suite/` serves the public
+ *                              dashboard page; every API requires ACCESS_KEY (header or
+ *                              ?code=). Existing routes above are untouched.
  *
  * Authentication: when ACCESS_KEY is configured, requests must send
  * `x-access-key: <key>` (or `Authorization: Bearer <key>`). When ACCESS_KEY
@@ -55,6 +59,7 @@ const { createCalRoutes } = require('./cal-routes');
 const { createG2ControlRoutes } = require('./g2-control-routes');
 const { createDcastRoutes } = require('./dcast-routes');
 const { createPickleRoutes } = require('./pickle-routes');
+const { createSuiteRoutes } = require('./suite-routes');
 
 const SERVICE_NAME = 'call-assistant-g2-relay';
 const SERVICE_VERSION = '0.1.0';
@@ -67,8 +72,8 @@ const MAX_QUESTION_CHARS = 2000;
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, x-access-key, Authorization',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, x-access-key, Authorization, Range',
   'Access-Control-Max-Age': '600',
 };
 
@@ -233,6 +238,25 @@ function createApp(options = {}) {
       portfolioStore,
     });
 
+  // G2 Suite routes (`/suite/*`) — Live 통화·통역, 회의록, 대시보드. Separate
+  // store (/tmp/suite-db.json) and audio dir (/tmp/suite-audio); never touches
+  // the existing stores or route prefixes.
+  const suiteRoutes =
+    options.suiteRoutes ||
+    createSuiteRoutes({
+      accessKey,
+      dbPath: options.suiteDbPath === undefined ? process.env.SUITE_DB_PATH || '/tmp/suite-db.json' : options.suiteDbPath,
+      audioDir: options.suiteAudioDir === undefined ? process.env.SUITE_AUDIO_DIR || '/tmp/suite-audio' : options.suiteAudioDir,
+      publicDir: options.suitePublicDir,
+      now,
+      geminiApiKey: options.suiteGeminiApiKey === undefined ? geminiApiKey : options.suiteGeminiApiKey,
+      model: options.suiteModel || model,
+      fetchImpl: options.suiteFetchImpl || fetchImpl,
+      liveTimeoutMs: options.suiteLiveTimeoutMs,
+      analysisTimeoutMs: options.suiteAnalysisTimeoutMs,
+      uploadThresholdBytes: options.suiteUploadThresholdBytes,
+    });
+
   function fxFromQuote(quote) {
     if (!quote) return null;
     return {
@@ -386,6 +410,12 @@ function createApp(options = {}) {
   async function handle(req, res) {
     const url = new URL(req.url || '/', 'http://call-assistant.local');
     const path = url.pathname.replace(/\/+$/, '') || '/';
+
+    // G2 Suite (`/suite/*`) — handles its own paths and CORS/OPTIONS; returns
+    // false for everything else so the existing routes below are unaffected.
+    if (path === '/suite' || path.startsWith('/suite/')) {
+      if (await suiteRoutes.handle(req, res)) return;
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS_HEADERS);
@@ -598,7 +628,7 @@ function createApp(options = {}) {
     });
   });
 
-  return { server, store, portfolioStore, calRoutes, g2ControlRoutes, dcastRoutes, pickleRoutes };
+  return { server, store, portfolioStore, calRoutes, g2ControlRoutes, dcastRoutes, pickleRoutes, suiteRoutes };
 }
 
 module.exports = {
