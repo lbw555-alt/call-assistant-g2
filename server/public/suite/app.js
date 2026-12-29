@@ -658,7 +658,8 @@ function renderMeetingDetail() {
     ? `📁 ${esc(m.groupInfo.name)} · ${m.groupInfo.order}차`
     : `📁 ${esc(m.title)}`;
   const when = fmtKoreanDate(m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt);
-  $('#md-meta').textContent = `${when} · ${fmtKoreanDuration(m.durationSec)}`;
+  const durLabel = m.durationSec > 0 ? fmtKoreanDuration(m.durationSec) : '길이 미상';
+  $('#md-meta').textContent = `${when} · ${durLabel}`;
   $$('#md-tabs [data-mdtab]').forEach((b) => b.classList.toggle('active', b.dataset.mdtab === state.detail.tab));
   renderAnalysisRow(m);
   renderTabBody();
@@ -1366,6 +1367,32 @@ function showUploadMeta(file) {
   $('#upload-progress').textContent = '';
 }
 
+function probeAudioDuration(file) {
+  return new Promise((resolve) => {
+    try {
+      const url = URL.createObjectURL(file);
+      const a = document.createElement('audio');
+      let done = false;
+      const finish = (value) => {
+        if (done) return;
+        done = true;
+        URL.revokeObjectURL(url);
+        resolve(value);
+      };
+      a.preload = 'metadata';
+      a.onloadedmetadata = () => {
+        const d = a.duration;
+        finish(Number.isFinite(d) && d > 0 ? Math.round(d * 10) / 10 : 0);
+      };
+      a.onerror = () => finish(0);
+      setTimeout(() => finish(0), 4000);
+      a.src = url;
+    } catch {
+      resolve(0);
+    }
+  });
+}
+
 async function uploadPendingMeeting() {
   const file = state.pendingFile;
   if (!file) return;
@@ -1376,6 +1403,8 @@ async function uploadPendingMeeting() {
   try {
     const qs = new URLSearchParams({ source: 'web' });
     if (title) qs.set('title', title);
+    const durationSec = await probeAudioDuration(file);
+    if (durationSec > 0) qs.set('durationSec', String(durationSec));
     const data = await api(`/suite/meetings/upload?${qs.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': file.type || 'audio/webm' },

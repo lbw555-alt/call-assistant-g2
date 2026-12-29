@@ -1,0 +1,52 @@
+name: Build G2 Suite ehpk
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'g2-suite-app/**'
+      - 'server/**'
+      - '.github/workflows/build-suite-ehpk.yml'
+  workflow_dispatch:
+
+jobs:
+  build-suite-ehpk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: g2-suite-app
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: g2-suite-app/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check and unit/integration tests (vitest)
+        run: |
+          npx tsc --noEmit
+          npm test
+
+      - name: Build (vite)
+        run: npm run build
+
+      - name: Pack Even Hub package (.ehpk)
+        run: npx evenhub pack app.json dist -o g2-suite.ehpk
+
+      - name: Verify artifact
+        run: |
+          ls -l g2-suite.ehpk
+          sha256sum g2-suite.ehpk
+
+      - name: Upload g2-suite.ehpk artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: g2-suite-ehpk
+          path: g2-suite-app/g2-suite.ehpk
+          if-no-files-found: error

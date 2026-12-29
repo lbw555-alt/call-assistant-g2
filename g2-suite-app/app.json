@@ -1,0 +1,26 @@
+{
+  "package_id": "com.leebyeongug.g2suite",
+  "edition": "202601",
+  "name": "Blackbear G2 Suite",
+  "version": "0.1.0",
+  "min_app_version": "2.5.0",
+  "min_sdk_version": "0.0.16",
+  "entrypoint": "index.html",
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "백곰 G2 스위트 서버(call-assistant-g2-relay)로 실시간 대화·양방향 통역 질문과 회의록 녹음을 보냅니다.",
+      "whitelist": [
+        "https://call-assistant-g2-relay.onrender.com",
+        "https://*.onrender.com"
+      ]
+    },
+    {
+      "name": "g2-microphone",
+      "desc": "Live 대화·통역 질문과 회의록 녹음을 안경 마이크로 녹음합니다."
+    }
+  ],
+  "supported_languages": [
+    "ko"
+  ]
+}

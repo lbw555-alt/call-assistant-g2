@@ -1,0 +1,25 @@
+{
+  "name": "g2-suite-app",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Blackbear G2 Suite — Live AI 통화·양방향 통역 + 실전형 회의록 for Even Realities G2",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "pack": "npm run build && evenhub pack app.json dist -o g2-suite.ehpk"
+  },
+  "dependencies": {
+    "@evenrealities/even_hub_sdk": "0.0.16"
+  },
+  "devDependencies": {
+    "@evenrealities/evenhub-cli": "0.3.1",
+    "@evenrealities/pretext": "0.1.4",
+    "@types/node": "^22.20.8",
+    "typescript": "~5.7.3",
+    "vite": "^5.4.11",
+    "vitest": "^2.1.8"
+  }
+}
