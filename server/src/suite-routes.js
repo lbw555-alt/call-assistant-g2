@@ -42,6 +42,11 @@
  *   POST   /suite/meetings/:id/analyze       retry AI analysis from the stored audio
  *   GET    /suite/meetings/:id/markdown      Markdown download
  *
+ * Global AI search (기록몽)
+ *   POST   /suite/ask                        { question } -> AI answer over every
+ *                                            meeting + evidence [{meetingId,title,
+ *                                            recordedAt,sec,speaker,quote}]
+ *
  * Groups (`/suite/groups`)
  *   GET /suite/groups, POST /suite/groups, GET/PATCH/DELETE /suite/groups/:id,
  *   POST /suite/groups/:id/summarize
@@ -74,6 +79,8 @@ const {
   resummarizeWithGemini,
   askMeetingWithGemini,
   fallbackMeetingAnswer,
+  askAllMeetingsWithGemini,
+  fallbackGlobalAnswer,
   summarizeGroupWithGemini,
 } = require('./suite-gemini');
 
@@ -2057,6 +2064,143 @@ function createSuiteRoutes(options = {}) {
     res.end(data);
   }
 
+  // ---------------------------------------------------------------- global AI record search (기록몽)
+
+  function groupNameOf(meetingId) {
+    for (const g of db.groups) {
+      if (Array.isArray(g.meetingIds) && g.meetingIds.includes(meetingId)) return g.name || '';
+    }
+    return '';
+  }
+
+  /** Compact, AI-friendly view of one stored meeting (speaker aliases resolved). */
+  function prepareMeetingForAsk(m) {
+    const names = speakerNamesMap(m);
+    const when = m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt;
+    return {
+      id: m.id,
+      title: m.title,
+      recordedAt: m.recordedAt || '',
+      recordedLabel: formatKst(when),
+      createdAt: m.createdAt || 0,
+      durationSec: m.durationSec,
+      groupName: groupNameOf(m.id),
+      summary: m.summary,
+      decisions: (m.decisions || []).map((d) => ({ text: d.text, owner: d.owner, due: d.due, evidence: (d.evidence || []).map((e) => ({ sec: e.sec })) })),
+      actionItems: (m.actionItems || []).map((a) => ({ text: a.text, owner: a.owner, due: a.due, evidence: (a.evidence || []).map((e) => ({ sec: e.sec })) })),
+      openItems: (m.openItems || []).map((o) => ({ text: o.text, evidence: (o.evidence || []).map((e) => ({ sec: e.sec })) })),
+      keyMoments: (m.keyMoments || []).map((k) => ({ sec: k.sec, label: k.label, summary: k.summary })),
+      utterances: includedUtterances(m).map((u) => ({
+        startSec: u.startSec,
+        speaker: names.get(u.speaker) || u.speaker,
+        text: u.text,
+      })),
+    };
+  }
+
+  /** Attach meeting title / recordedAt to evidence and drop unknown or duplicate rows. */
+  function finalizeGlobalEvidence(list) {
+    const out = [];
+    const seen = new Set();
+    for (const e of Array.isArray(list) ? list : []) {
+      if (out.length >= 12) break;
+      const m = store.meeting(e && e.meetingId);
+      if (!m) continue;
+      const names = speakerNamesMap(m);
+      let sec = Number.isFinite(Number(e.sec)) && e.sec !== null && e.sec !== '' ? roundSec(e.sec) : null;
+      let speaker = str(e.speaker, 40);
+      let quote = str(e.quote, 300);
+      // Fill gaps from the utterance nearest the timestamp when the model gave only a sec.
+      if (sec !== null && (!quote || !speaker)) {
+        const utts = includedUtterances(m);
+        const nearest = utts
+          .filter((u) => u.startSec <= sec + 1)
+          .sort((a, b) => b.startSec - a.startSec)[0];
+        if (nearest && !quote) quote = str(nearest.text, 300);
+        if (nearest && !speaker) speaker = names.get(nearest.speaker) || nearest.speaker;
+      }
+      const key = `${m.id}|${sec ?? ''}|${quote}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        meetingId: m.id,
+        title: m.title,
+        recordedAt: m.recordedAt || '',
+        createdAt: m.createdAt || 0,
+        sec,
+        speaker,
+        quote,
+      });
+    }
+    return out;
+  }
+
+  async function handleGlobalAsk(req, res) {
+    let body;
+    try {
+      body = parseJsonBuffer(await readBody(req, MAX_JSON_BYTES));
+    } catch (err) {
+      return sendRequestError(res, err);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return sendError(res, 400, 'invalid_body');
+    const question = str(body.question ?? body.query ?? body.q, MAX_QUESTION_CHARS);
+    if (!question) return sendError(res, 400, 'question_required', '검색어나 질문을 입력하세요.');
+    const meetings = [...db.meetings]
+      .filter((m) => m.utterances.length > 0 || m.summary || m.decisions.length || m.actionItems.length || m.openItems.length)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    if (meetings.length === 0) {
+      return sendJson(res, 200, {
+        ok: true,
+        question,
+        answer: '저장된 회의록이 아직 없습니다. 회의를 녹음하거나 올린 뒤 다시 물어보세요.',
+        evidence: [],
+        source: 'empty',
+      });
+    }
+    const prepared = meetings.map(prepareMeetingForAsk);
+    if (!geminiApiKey) {
+      const result = fallbackGlobalAnswer(prepared, question);
+      return sendJson(res, 200, {
+        ok: true,
+        question,
+        answer: result.answer,
+        evidence: finalizeGlobalEvidence(result.evidence),
+        source: 'fallback',
+        meetingCount: prepared.length,
+      });
+    }
+    try {
+      const result = await askAllMeetingsWithGemini({
+        apiKey: geminiApiKey,
+        model,
+        question,
+        meetings: prepared,
+        fetchImpl,
+        timeoutMs: 90_000,
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        question,
+        answer: result.answer,
+        evidence: finalizeGlobalEvidence(result.evidence),
+        source: 'gemini',
+        model,
+        meetingCount: prepared.length,
+      });
+    } catch (err) {
+      const result = fallbackGlobalAnswer(prepared, question);
+      return sendJson(res, 200, {
+        ok: true,
+        question,
+        answer: result.answer,
+        evidence: finalizeGlobalEvidence(result.evidence),
+        source: 'fallback',
+        meetingCount: prepared.length,
+        warning: `Gemini 호출 실패로 키워드 검색 결과를 반환했습니다: ${String(err.message || err).slice(0, 200)}`,
+      });
+    }
+  }
+
   // ---------------------------------------------------------------- groups
 
   function serializeGroup(group) {
@@ -2358,6 +2502,7 @@ function createSuiteRoutes(options = {}) {
       return sendJson(res, 200, { ok: true, count: list.length, meetings: list });
     }
     if (sub === '/meetings/upload' && method === 'POST') return handleUpload(req, res, url);
+    if (sub === '/ask' && method === 'POST') return handleGlobalAsk(req, res);
     if (sub === '/meetings/stream/start' && method === 'POST') return handleStreamStart(req, res);
 
     let m = /^\/meetings\/stream\/([A-Za-z0-9_]+)\/(chunk|finish|cancel)$/.exec(sub);

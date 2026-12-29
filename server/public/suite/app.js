@@ -26,6 +26,11 @@ const state = {
   meetingsQuery: '',
   searchQuery: '',
   searchResults: null,
+  searchMode: 'keyword', // 'keyword' | 'ai' (기록몽)
+  aiQuestion: '',
+  aiAsk: null, // { question, answer, evidence, source, warning } | { question, pending } | { question, error }
+  aiBusy: false,
+  shareOptions: { content: 'all', speakers: true, times: true },
   detail: {
     id: null,
     meeting: null,
@@ -571,17 +576,27 @@ function meetingCardHtml(m, { searching = false } = {}) {
 function renderMeetingsList() {
   const box = $('#meetings-list');
   if (!box) return;
+  if (state.searchMode === 'ai') renderAiAnswer();
   const statusEl = $('#meeting-search-status');
   const clearBtn = $('#meeting-search-clear');
   const searching = Boolean(state.searchQuery);
-  if (clearBtn) clearBtn.classList.toggle('hidden', !state.meetingsQuery.trim());
+  if (clearBtn) {
+    const currentText = state.searchMode === 'ai' ? state.aiQuestion : state.meetingsQuery;
+    clearBtn.classList.toggle('hidden', !String(currentText || '').trim());
+  }
   const list = searching ? state.searchResults || [] : state.meetings;
   if (statusEl) {
-    statusEl.textContent = searching
-      ? `“${state.searchQuery}” 검색 결과: ${list.length}개 회의`
-      : state.meetings.length
-        ? `전체 ${state.meetings.length}개 회의록`
-        : '';
+    if (state.searchMode === 'ai') {
+      statusEl.textContent = state.aiBusy
+        ? 'AI가 전체 회의록을 읽고 정리하는 중…'
+        : state.meetings.length
+          ? `전체 ${state.meetings.length}개 회의록 — 위에 검색어나 질문을 넣으면 AI가 어떤 대화를 했는지 정리해 줍니다.`
+          : '';
+    } else if (searching) {
+      statusEl.textContent = `“${state.searchQuery}” 검색 결과: ${list.length}개 회의`;
+    } else {
+      statusEl.textContent = state.meetings.length ? `전체 ${state.meetings.length}개 회의록` : '';
+    }
   }
   if (list.length === 0) {
     box.innerHTML = searching
@@ -590,6 +605,145 @@ function renderMeetingsList() {
     return;
   }
   box.innerHTML = list.map((m) => meetingCardHtml(m, { searching })).join('');
+}
+
+// ------------------------------------------------------------------ AI 전체 기록 검색 (기록몽)
+
+const SEARCH_MODE_META = {
+  keyword: { icon: '🔍', placeholder: '회의록 전체 검색 (제목·요약·대화록·화자)' },
+  ai: { icon: '✨', placeholder: 'AI에게 묻기 (예: 어린이집 코약 얘기, 신제품 일정 어떻게 됐어?)' },
+};
+
+function setSearchMode(mode) {
+  if (mode !== 'ai' && mode !== 'keyword') return;
+  if (state.searchMode === mode) return;
+  const input = $('#meeting-search-input');
+  const raw = input ? input.value : '';
+  if (state.searchMode === 'keyword') state.meetingsQuery = raw;
+  else state.aiQuestion = raw;
+  state.searchMode = mode;
+  $$('#btn-search-mode-keyword, #btn-search-mode-ai').forEach((b) => b.classList.toggle('on', b.dataset.searchMode === mode));
+  const meta = SEARCH_MODE_META[mode];
+  if (input) {
+    input.placeholder = meta.placeholder;
+    input.value = mode === 'ai' ? state.aiQuestion : state.meetingsQuery;
+  }
+  const ico = $('.search-ico');
+  if (ico) ico.textContent = meta.icon;
+  const clearBtn = $('#meeting-search-clear');
+  const goBtn = $('#meeting-search-go');
+  if (clearBtn) clearBtn.classList.toggle('hidden', !input || !input.value.trim());
+  if (goBtn) goBtn.classList.toggle('hidden', mode !== 'ai');
+  if (mode === 'ai') {
+    state.meetingsQuery = '';
+    state.aiQuestion = input ? input.value.trim() : '';
+  } else {
+    state.meetingsQuery = input ? input.value : '';
+  }
+  renderAiAnswer();
+  loadMeetings(true);
+}
+
+async function runAiAsk() {
+  const input = $('#meeting-search-input');
+  const question = (input && input.value.trim()) || '';
+  if (!question || state.aiBusy) return;
+  state.aiQuestion = question;
+  state.aiBusy = true;
+  state.aiAsk = { question, pending: true };
+  renderAiAnswer();
+  renderMeetingsList();
+  try {
+    const data = await api('/suite/ask', { method: 'POST', json: { question } });
+    state.aiAsk = {
+      question,
+      answer: data.answer || '',
+      evidence: data.evidence || [],
+      source: data.source || '',
+      warning: data.warning || '',
+      meetingCount: data.meetingCount || 0,
+    };
+  } catch (err) {
+    state.aiAsk = { question, error: err.message || 'AI 검색에 실패했습니다.' };
+  } finally {
+    state.aiBusy = false;
+    renderAiAnswer();
+    renderMeetingsList();
+  }
+}
+
+function groupAiEvidence(evidence) {
+  const groups = [];
+  const byId = new Map();
+  for (const e of evidence || []) {
+    if (!e || !e.meetingId) continue;
+    let g = byId.get(e.meetingId);
+    if (!g) {
+      g = { meetingId: e.meetingId, title: e.title || '제목 없는 회의', recordedAt: e.recordedAt || '', createdAt: e.createdAt || 0, refs: [] };
+      byId.set(e.meetingId, g);
+      groups.push(g);
+    }
+    g.refs.push(e);
+  }
+  return groups;
+}
+
+function renderAiAnswer() {
+  const box = $('#ai-answer-card');
+  if (!box) return;
+  const data = state.aiAsk;
+  if (state.searchMode !== 'ai' || !data) {
+    box.classList.add('hidden');
+    box.innerHTML = '';
+    return;
+  }
+  box.classList.remove('hidden');
+  const head = `<div class="ai-answer-head"><span class="ai-answer-title">✨ 기록몽 AI 답변</span>${
+    data.pending ? '' : `<button type="button" class="link small" data-ai-act="clear">답변 지우기</button>`
+  }</div>`;
+  const qLine = `<div class="ai-question">“${esc(data.question || '')}”</div>`;
+  if (data.pending) {
+    box.innerHTML = `${head}${qLine}<div class="muted small ai-pending">AI가 저장된 전체 회의록을 읽고 어떤 대화를 했는지 정리하는 중…</div>`;
+    return;
+  }
+  if (data.error) {
+    box.innerHTML = `${head}${qLine}<div class="error">${esc(data.error)}</div>`;
+    return;
+  }
+  const sourceLabel = data.source === 'gemini' ? 'AI 정리' : data.source === 'fallback' ? '키워드 검색' : data.source === 'empty' ? '회의록 없음' : '답변';
+  const groups = groupAiEvidence(data.evidence);
+  const evidenceHtml = groups.length
+    ? `<div class="ai-evidence">${groups
+        .map((g) => {
+          const when = g.recordedAt ? Date.parse(g.recordedAt) || g.createdAt : g.createdAt;
+          const firstSec = g.refs.map((r) => r.sec).find((s) => s !== null && s !== undefined && Number.isFinite(Number(s)));
+          return `<div class="ai-ev-group">
+            <button type="button" class="ai-ev-title" data-meeting="${esc(g.meetingId)}" ${firstSec !== undefined ? `data-sec="${Number(firstSec)}"` : ''}>
+              <span class="ai-ev-meeting">${esc(g.title)}</span>
+              <span class="ai-ev-date">${esc(when ? fmtKoreanDate(when) : '')}</span>
+              <span class="ai-ev-go">회의록 열기 ›</span>
+            </button>
+            ${g.refs
+              .map((r) => {
+                const hasSec = r.sec !== null && r.sec !== undefined && Number.isFinite(Number(r.sec));
+                return `<button type="button" class="ai-ref-row" data-meeting="${esc(g.meetingId)}" ${hasSec ? `data-sec="${Number(r.sec)}"` : ''}>
+                  ${hasSec ? `<span class="match-sec">▶ ${esc(fmtClock(r.sec))}</span>` : ''}
+                  ${r.speaker ? `<b class="match-speaker">${esc(r.speaker)}</b>` : ''}
+                  <span class="match-text">${esc(r.quote || '')}</span>
+                </button>`;
+              })
+              .join('')}
+          </div>`;
+        })
+        .join('')}</div>`
+    : '';
+  box.innerHTML = `${head}${qLine}
+    <div class="ai-answer-text">${esc(data.answer || '')}</div>
+    <div class="ai-answer-meta muted small"><span class="badge">${esc(sourceLabel)}</span>${
+      data.meetingCount ? ` 전체 회의록 ${data.meetingCount}건을 살펴보았습니다.` : ''
+    }${groups.length ? ' 근거 회의를 누르면 해당 회의록의 그 시각부터 재생합니다.' : ''}</div>
+    ${evidenceHtml}
+    ${data.warning ? `<div class="muted small" style="margin-top:6px">${esc(data.warning)}</div>` : ''}`;
 }
 
 function renderGroupPicker() {
@@ -1158,43 +1312,150 @@ function selectedUtterancesText(m, ids, { markdown = false } = {}) {
   return lines.join('\n');
 }
 
-function meetingWholeText(m) {
+function shareEvidenceStamp(evidence, opts) {
+  if (!opts.times) return '';
+  const list = Array.isArray(evidence) ? evidence : [];
+  const stamps = [...new Set(list.filter((e) => e && Number.isFinite(Number(e.sec))).map((e) => fmtClock(e.sec)))];
+  return stamps.length ? ` (근거 ${stamps.join(', ')})` : '';
+}
+
+/**
+ * Compose the shareable text for the options picked in the share sheet:
+ *   content: 'topic' (요약·결정·할 일·미결) | 'transcript' (대화록) | 'all'
+ *   speakers: include speaker names in the transcript (화자 구분(별칭) 포함)
+ *   times: include [mm:ss] stamps and evidence timestamps (시간 포함)
+ */
+function buildShareText(m, opts = {}) {
+  const o = { content: opts.content || 'all', speakers: opts.speakers !== false, times: opts.times !== false };
   const a = currentAnalysis(m);
-  const decisions = a ? a.decisions : m.decisions || [];
-  const actionItems = a ? a.actionItems : m.actionItems || [];
-  const openItems = a ? a.openItems : m.openItems || [];
+  const summary = (a ? a.summary : m.summary) || '';
+  const decisions = (a ? a.decisions : m.decisions) || [];
+  const actionItems = (a ? a.actionItems : m.actionItems) || [];
+  const openItems = (a ? a.openItems : m.openItems) || [];
   const lines = [];
   lines.push(m.title);
   lines.push(`${fmtKoreanDate(m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt)} · ${fmtKoreanDuration(m.durationSec)}`);
-  lines.push('');
-  lines.push('■ 핵심 요약');
-  lines.push((a ? a.summary : m.summary) || '(요약 없음)');
-  if (decisions.length) {
-    lines.push('', '■ 결정 사항');
-    for (const d of decisions) lines.push(`- ${d.text}${d.evidence?.length ? ` (근거 ${d.evidence.map((e) => fmtClock(e.sec)).join(', ')})` : ''}`);
-  }
-  if (actionItems.length) {
-    lines.push('', '■ 할 일');
-    for (const t of actionItems) {
-      const meta = [t.owner ? `담당 ${t.owner}` : '', t.due ? `기한 ${t.due}` : ''].filter(Boolean).join(' · ');
-      lines.push(`- ${t.text}${meta ? ` — ${meta}` : ''}${t.evidence?.length ? ` (근거 ${t.evidence.map((e) => fmtClock(e.sec)).join(', ')})` : ''}`);
+  if (o.content === 'all' || o.content === 'topic') {
+    lines.push('', '■ 핵심 요약', summary || '(요약 없음)');
+    if (decisions.length) {
+      lines.push('', '■ 결정 사항');
+      for (const d of decisions) lines.push(`- ${d.text}${shareEvidenceStamp(d.evidence, o)}`);
+    }
+    if (actionItems.length) {
+      lines.push('', '■ 할 일');
+      for (const t of actionItems) {
+        const meta = [t.owner ? `담당 ${t.owner}` : '', t.due ? `기한 ${t.due}` : ''].filter(Boolean).join(' · ');
+        lines.push(`- ${t.text}${meta ? ` — ${meta}` : ''}${shareEvidenceStamp(t.evidence, o)}`);
+      }
+    }
+    if (openItems.length) {
+      lines.push('', '■ 미결 사항');
+      for (const k of openItems) lines.push(`- ${k.text}${shareEvidenceStamp(k.evidence, o)}`);
     }
   }
-  if (openItems.length) {
-    lines.push('', '■ 미결 사항');
-    for (const o of openItems) lines.push(`- ${o.text}`);
-  }
-  lines.push('', '■ 대화록');
-  for (const u of m.utterances || []) {
-    if (isExcludedUtterance(m, u)) continue;
-    lines.push(`[${fmtClock(u.startSec)}] ${u.speakerName || u.speaker}: ${u.text}`);
+  if (o.content === 'all' || o.content === 'transcript') {
+    lines.push('', '■ 대화록');
+    let count = 0;
+    for (const u of m.utterances || []) {
+      if (isExcludedUtterance(m, u)) continue;
+      const head = [];
+      if (o.times) head.push(`[${fmtClock(u.startSec)}]`);
+      if (o.speakers) head.push(`${u.speakerName || u.speaker}:`);
+      lines.push(head.length ? `${head.join(' ')} ${u.text}` : u.text);
+      count += 1;
+    }
+    if (count === 0) lines.push('(대화록 없음)');
   }
   return lines.join('\n');
 }
 
-function buildPrintHtml(m) {
-  const text = meetingWholeText(m);
+function buildShareMarkdown(m, opts = {}) {
+  const o = { content: opts.content || 'all', speakers: opts.speakers !== false, times: opts.times !== false };
+  const a = currentAnalysis(m);
+  const summary = (a ? a.summary : m.summary) || '';
+  const decisions = (a ? a.decisions : m.decisions) || [];
+  const actionItems = (a ? a.actionItems : m.actionItems) || [];
+  const openItems = (a ? a.openItems : m.openItems) || [];
+  const lines = [];
+  lines.push(`# ${m.title}`, '');
+  lines.push(`- 일시: ${fmtKoreanDate(m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt)}`);
+  lines.push(`- 길이: ${fmtKoreanDuration(m.durationSec)}`, '');
+  if (o.content === 'all' || o.content === 'topic') {
+    lines.push('## 핵심 요약', summary || '(요약 없음)', '');
+    if (decisions.length) {
+      lines.push('## 결정 사항');
+      for (const d of decisions) lines.push(`- ${d.text}${shareEvidenceStamp(d.evidence, o)}`);
+      lines.push('');
+    }
+    if (actionItems.length) {
+      lines.push('## 할 일');
+      for (const t of actionItems) {
+        const meta = [t.owner ? `담당 ${t.owner}` : '', t.due ? `기한 ${t.due}` : ''].filter(Boolean).join(' · ');
+        lines.push(`- [ ] ${t.text}${meta ? ` — ${meta}` : ''}${shareEvidenceStamp(t.evidence, o)}`);
+      }
+      lines.push('');
+    }
+    if (openItems.length) {
+      lines.push('## 미결 사항');
+      for (const k of openItems) lines.push(`- ${k.text}${shareEvidenceStamp(k.evidence, o)}`);
+      lines.push('');
+    }
+  }
+  if (o.content === 'all' || o.content === 'transcript') {
+    lines.push('## 대화록');
+    let count = 0;
+    for (const u of m.utterances || []) {
+      if (isExcludedUtterance(m, u)) continue;
+      const head = [];
+      if (o.times) head.push(`[${fmtClock(u.startSec)}]`);
+      if (o.speakers) head.push(`${u.speakerName || u.speaker}:`);
+      lines.push(head.length ? `- ${head.join(' ')} ${u.text}` : `- ${u.text}`);
+      count += 1;
+    }
+    if (count === 0) lines.push('(대화록 없음)');
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+function meetingWholeText(m) {
+  return buildShareText(m, { content: 'all', speakers: true, times: true });
+}
+
+function buildPrintHtml(m, opts) {
+  const text = buildShareText(m, opts || { content: 'all', speakers: true, times: true });
   return `<h1>${esc(m.title)}</h1>` + text.split('\n').slice(1).map((line) => `<div class="print-line">${esc(line) || '&nbsp;'}</div>`).join('');
+}
+
+function readShareOptions() {
+  const checked = $('#share-content input[name="share-content"]:checked');
+  return {
+    content: checked ? checked.value : 'all',
+    speakers: $('#share-speakers') ? $('#share-speakers').checked : true,
+    times: $('#share-times') ? $('#share-times').checked : true,
+  };
+}
+
+function renderSharePreview() {
+  const m = state.detail.meeting;
+  const pre = $('#share-preview');
+  if (!m || !pre) return;
+  const opts = readShareOptions();
+  state.shareOptions = opts;
+  pre.textContent = buildShareText(m, opts);
+}
+
+function renderShareSheet() {
+  const m = state.detail.meeting;
+  if (!m) return;
+  const opts = state.shareOptions || { content: 'all', speakers: true, times: true };
+  const radio = $(`#share-content input[name="share-content"][value="${opts.content || 'all'}"]`);
+  if (radio) radio.checked = true;
+  const sp = $('#share-speakers');
+  if (sp) sp.checked = opts.speakers !== false;
+  const tm = $('#share-times');
+  if (tm) tm.checked = opts.times !== false;
+  renderSharePreview();
 }
 
 async function askMeeting() {
@@ -1406,6 +1667,7 @@ function openSheet(name) {
       if (input) input.focus();
     }, 60);
   }
+  if (name === 'share') renderShareSheet();
 }
 
 function closeAllSheets() {
@@ -1415,21 +1677,18 @@ function closeAllSheets() {
 async function handleShareAction(kind) {
   const m = state.detail.meeting;
   if (!m) return;
+  const opts = readShareOptions();
+  state.shareOptions = opts;
+  const text = buildShareText(m, opts);
   closeAllSheets();
   if (kind === 'md') {
-    try {
-      const md = await api(`/suite/meetings/${encodeURIComponent(m.id)}/markdown`);
-      downloadBlob(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${safeFileName(m.title)}.md`);
-    } catch (err) {
-      toast(err.message);
-    }
+    downloadBlob(new Blob([buildShareMarkdown(m, opts)], { type: 'text/markdown;charset=utf-8' }), `${safeFileName(m.title)}.md`);
   } else if (kind === 'txt') {
-    downloadBlob(new Blob([meetingWholeText(m)], { type: 'text/plain;charset=utf-8' }), `${safeFileName(m.title)}.txt`);
+    downloadBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), `${safeFileName(m.title)}.txt`);
   } else if (kind === 'pdf') {
-    $('#print-area').innerHTML = buildPrintHtml(m);
+    $('#print-area').innerHTML = buildPrintHtml(m, opts);
     window.print();
   } else if (kind === 'system') {
-    const text = meetingWholeText(m);
     if (navigator.share) {
       try {
         await navigator.share({ title: m.title, text });
@@ -1446,8 +1705,8 @@ async function handleShareAction(kind) {
     }
   } else if (kind === 'copy') {
     try {
-      await navigator.clipboard.writeText(meetingWholeText(m));
-      toast('회의록을 클립보드에 복사했습니다.');
+      await navigator.clipboard.writeText(text);
+      toast('미리보기 내용을 클립보드에 복사했습니다.');
     } catch {
       toast('복사하지 못했습니다.');
     }
@@ -1791,31 +2050,64 @@ function bindEvents() {
     if (card) openMeeting(card.dataset.meeting, card.dataset.sec ?? null);
   });
 
-  // Meetings full-text search (debounced; Enter searches immediately)
+  // Meetings search: keyword full-text search OR AI (기록몽) question over all meetings
   const meetingSearchInput = $('#meeting-search-input');
   const meetingSearchClear = $('#meeting-search-clear');
+  const meetingSearchGo = $('#meeting-search-go');
   const runMeetingSearch = debounce(() => loadMeetings(true), 260);
   if (meetingSearchInput) {
     meetingSearchInput.addEventListener('input', () => {
-      state.meetingsQuery = meetingSearchInput.value;
       meetingSearchClear.classList.toggle('hidden', !meetingSearchInput.value.trim());
+      if (state.searchMode === 'ai') {
+        state.aiQuestion = meetingSearchInput.value;
+        return;
+      }
+      state.meetingsQuery = meetingSearchInput.value;
       runMeetingSearch();
     });
     meetingSearchInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
-        state.meetingsQuery = meetingSearchInput.value;
-        loadMeetings(true);
+        if (state.searchMode === 'ai') {
+          runAiAsk();
+        } else {
+          state.meetingsQuery = meetingSearchInput.value;
+          loadMeetings(true);
+        }
       }
     });
   }
   if (meetingSearchClear) {
     meetingSearchClear.addEventListener('click', () => {
       meetingSearchInput.value = '';
-      state.meetingsQuery = '';
       meetingSearchClear.classList.add('hidden');
-      loadMeetings(true);
+      if (state.searchMode === 'ai') {
+        state.aiQuestion = '';
+        state.aiAsk = null;
+        renderAiAnswer();
+        renderMeetingsList();
+      } else {
+        state.meetingsQuery = '';
+        loadMeetings(true);
+      }
       meetingSearchInput.focus();
+    });
+  }
+  if (meetingSearchGo) meetingSearchGo.addEventListener('click', runAiAsk);
+  $$('#btn-search-mode-keyword, #btn-search-mode-ai').forEach((b) =>
+    b.addEventListener('click', () => setSearchMode(b.dataset.searchMode)),
+  );
+  const aiCard = $('#ai-answer-card');
+  if (aiCard) {
+    aiCard.addEventListener('click', (e) => {
+      const clearBtn = e.target.closest('[data-ai-act="clear"]');
+      if (clearBtn) {
+        state.aiAsk = null;
+        renderAiAnswer();
+        return;
+      }
+      const refEl = e.target.closest('[data-meeting]');
+      if (refEl) openMeeting(refEl.dataset.meeting, refEl.dataset.sec ?? null);
     });
   }
   $('#btn-back-meetings').addEventListener('click', showMeetingsList);
@@ -1917,6 +2209,9 @@ function bindEvents() {
   $('#share-overlay').addEventListener('click', (e) => {
     const el = e.target.closest('[data-share]');
     if (el) handleShareAction(el.dataset.share);
+  });
+  $('#share-overlay').addEventListener('change', (e) => {
+    if (e.target.closest('.share-options')) renderSharePreview();
   });
   $('#menu-overlay').addEventListener('click', (e) => {
     const el = e.target.closest('[data-menu]');

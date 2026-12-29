@@ -961,6 +961,264 @@ async function summarizeGroupWithGemini({
   };
 }
 
+// ------------------------------------------------------------------ Global AI record search (기록몽)
+
+const GLOBAL_ASK_MAX_TOTAL_CHARS = 120_000;
+const GLOBAL_ASK_MAX_PER_MEETING_CHARS = 24_000;
+const GLOBAL_ASK_MAX_REFERENCES = 12;
+
+function clockList(evidence) {
+  if (!Array.isArray(evidence)) return '';
+  const stamps = evidence
+    .filter((e) => e && Number.isFinite(Number(e.sec)))
+    .map((e) => formatClock(e.sec))
+    .filter((v, i, arr) => arr.indexOf(v) === i);
+  return stamps.length ? ` (근거 ${stamps.join(', ')})` : '';
+}
+
+/**
+ * Render one meeting as a compact context block for the global AI search.
+ * `ref` is the short key the model cites back (M1, M2, …).
+ */
+function buildGlobalMeetingBlock(m, ref, maxChars = GLOBAL_ASK_MAX_PER_MEETING_CHARS) {
+  const head = [];
+  head.push(`### [${ref}] id=${m.id}`);
+  head.push(`제목: ${m.title || '제목 없는 회의'}`);
+  if (m.recordedLabel) head.push(`일시: ${m.recordedLabel}`);
+  if (m.groupName) head.push(`묶음: ${m.groupName}`);
+  if (m.durationSec) head.push(`길이: ${formatClock(m.durationSec)}`);
+  if (m.summary) head.push(`요약: ${m.summary}`);
+  if (m.decisions?.length) {
+    head.push(`결정 사항:\n${m.decisions.map((d) => `- ${d.text}${clockList(d.evidence)}`).join('\n')}`);
+  }
+  if (m.actionItems?.length) {
+    head.push(
+      `할 일:\n${m.actionItems
+        .map((a) => {
+          const meta = [a.owner ? `담당 ${a.owner}` : '', a.due ? `기한 ${a.due}` : ''].filter(Boolean).join(', ');
+          return `- ${a.text}${meta ? ` (${meta})` : ''}${clockList(a.evidence)}`;
+        })
+        .join('\n')}`,
+    );
+  }
+  if (m.openItems?.length) {
+    head.push(`미결 사항:\n${m.openItems.map((o) => `- ${o.text}${clockList(o.evidence)}`).join('\n')}`);
+  }
+  if (m.keyMoments?.length) {
+    head.push(
+      `주요 시점:\n${m.keyMoments
+        .slice(0, 20)
+        .map((k) => `- [${formatClock(k.sec)}] ${k.label}${k.summary ? ` — ${k.summary}` : ''}`)
+        .join('\n')}`,
+    );
+  }
+  let block = head.join('\n');
+  const utterances = Array.isArray(m.utterances) ? m.utterances : [];
+  if (utterances.length) {
+    const lines = [];
+    let used = 0;
+    const budget = Math.max(0, maxChars - block.length);
+    for (const u of utterances) {
+      const name = u.speaker || '화자';
+      const line = `[${formatClock(u.startSec)}] ${name}: ${u.text}`;
+      if (used + line.length + 1 > budget) {
+        lines.push('… (이하 대화록 생략)');
+        break;
+      }
+      lines.push(line);
+      used += line.length + 1;
+    }
+    block += `\n대화록:\n${lines.join('\n')}`;
+  }
+  return block;
+}
+
+/** Concatenate meeting blocks within a total character budget (most recent first). */
+function buildGlobalMeetingContext(meetings, { maxTotalChars = GLOBAL_ASK_MAX_TOTAL_CHARS, maxPerMeetingChars = GLOBAL_ASK_MAX_PER_MEETING_CHARS } = {}) {
+  const blocks = [];
+  const refs = [];
+  let used = 0;
+  for (let i = 0; i < meetings.length; i += 1) {
+    const m = meetings[i];
+    const ref = `M${i + 1}`;
+    const remaining = maxTotalChars - used;
+    if (remaining < 400) break;
+    refs.push({ ref, meeting: m });
+    const block = buildGlobalMeetingBlock(m, ref, Math.min(maxPerMeetingChars, remaining));
+    blocks.push(block);
+    used += block.length + 2;
+  }
+  return { text: blocks.join('\n\n'), refs };
+}
+
+function locateUtteranceByQuote(m, quote) {
+  const q = String(quote || '').trim().toLowerCase();
+  if (!q) return null;
+  for (const u of m.utterances || []) {
+    const t = String(u.text || '').toLowerCase();
+    if (!t) continue;
+    if (t.includes(q) || (q.length >= 4 && q.includes(t))) return u;
+  }
+  return null;
+}
+
+function toSec(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n * 10) / 10;
+}
+
+/**
+ * Ask a natural-language question across every stored meeting.
+ * Returns { answer, evidence: [{ meetingId, sec, speaker, quote }] }.
+ */
+async function askAllMeetingsWithGemini({
+  apiKey,
+  model = DEFAULT_MODEL,
+  question,
+  meetings,
+  fetchImpl = fetch,
+  timeoutMs = 150_000,
+}) {
+  const { text: context, refs } = buildGlobalMeetingContext(meetings);
+  const prompt =
+    `아래는 저장된 전체 회의록 ${meetings.length}건이다. 각 회의는 [M1], [M2] … 번호가 붙어 있다.\n\n` +
+    `${context}\n\n` +
+    `질문: ${question}\n\n` +
+    '위 전체 회의록을 근거로 질문에 답하세요. 어떤 회의에서 누가 어떤 대화를 했는지 회의별로 묶어 한국어로 정리하고, ' +
+    '관련된 발화의 원문(quote)과 시각(sec, 초 단위 숫자)을 references에 넣으세요. ' +
+    '해당 내용이 회의록에 없으면 지어내지 말고 "회의록에서 찾을 수 없습니다"라고 답하세요. ' +
+    '반드시 아래 JSON 형식으로만 응답하세요.\n' +
+    '{\n' +
+    '  "answer": "질문에 대한 정리",\n' +
+    '  "references": [{"meeting": "M1", "sec": 12, "speaker": "화자 2", "quote": "근거가 된 발화 원문"}]\n' +
+    '}';
+  const body = {
+    system_instruction: {
+      parts: [
+        {
+          text: '당신은 저장된 전체 회의록에서 사용자의 질문과 관련된 대화를 찾아 정리하는 검색 비서입니다. 회의록만 근거로 답하고, 근거 회의와 발화 시각을 붙이세요. 반드시 한국어 JSON만 출력하세요.',
+        },
+      ],
+    },
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { temperature: 0.2, maxOutputTokens: 2048, responseMimeType: 'application/json' },
+  };
+  const data = await geminiGenerate({ apiKey, model, body, fetchImpl, timeoutMs });
+  const raw = responseText(data);
+  const parsed = extractJson(raw);
+  const byRef = new Map();
+  for (const { ref, meeting } of refs) {
+    byRef.set(ref, meeting);
+    byRef.set(meeting.id, meeting);
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const answer = cleanText(parsed.answer ?? parsed.text ?? '', 4000);
+    const list = Array.isArray(parsed.references) ? parsed.references : Array.isArray(parsed.evidence) ? parsed.evidence : [];
+    const evidence = [];
+    const seen = new Set();
+    for (const r of list) {
+      if (evidence.length >= GLOBAL_ASK_MAX_REFERENCES) break;
+      const obj = typeof r === 'string' ? { meeting: r } : r && typeof r === 'object' ? r : null;
+      if (!obj) continue;
+      const key = String(obj.meeting ?? obj.meeting_id ?? obj.meetingId ?? obj.id ?? '').trim();
+      const m = byRef.get(key) || byRef.get(key.toUpperCase());
+      if (!m) continue;
+      const quote = cleanText(obj.quote ?? obj.text ?? '', 300);
+      const u = locateUtteranceByQuote(m, quote);
+      let sec = toSec(obj.sec ?? obj.startSec ?? obj.time);
+      if (sec === null && u) sec = toSec(u.startSec);
+      const speaker = cleanText(obj.speaker ?? '', 40) || (u ? u.speaker : '');
+      const dedupe = `${m.id}|${sec ?? ''}|${quote || (u ? u.text : '')}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      evidence.push({ meetingId: m.id, sec, speaker, quote: quote || (u ? cleanText(u.text, 300) : '') });
+    }
+    if (answer) return { answer, evidence };
+  }
+  return { answer: cleanText(raw, 4000) || '답변을 만들지 못했습니다.', evidence: [] };
+}
+
+const GLOBAL_ASK_STOPWORDS = new Set([
+  '어떤', '어떻게', '어디서', '누가', '언제', '뭐라고', '관련', '대화', '얘기', '이야기', '회의', '회의록', '내용',
+  '알려줘', '알려', '해줘', '있었어', '있어', '했어', '됐어', '대해', '에서', '으로', '그리고', '그거', '저거', '무슨',
+]);
+
+/** Keyword fallback for POST /suite/ask (no Gemini key or Gemini failure). */
+function fallbackGlobalAnswer(meetings, question) {
+  const tokens = String(question ?? '')
+    .toLowerCase()
+    .split(/[^0-9a-z가-힣]+/u)
+    .filter((t) => t.length >= 2 && !GLOBAL_ASK_STOPWORDS.has(t));
+  if (tokens.length === 0) {
+    return { answer: '검색할 단어를 찾지 못했습니다. 더 구체적인 검색어를 넣어 보세요. (키워드 검색)', evidence: [] };
+  }
+  const hits = [];
+  for (const m of meetings) {
+    const hayParts = [m.title, m.groupName, m.summary];
+    for (const d of m.decisions || []) hayParts.push(d.text, d.owner, d.due);
+    for (const a of m.actionItems || []) hayParts.push(a.text, a.owner, a.due);
+    for (const o of m.openItems || []) hayParts.push(o.text);
+    for (const u of m.utterances || []) hayParts.push(u.text, u.speaker);
+    const hay = hayParts.filter(Boolean).join('\n').toLowerCase();
+    const matchedTokens = tokens.filter((t) => hay.includes(t));
+    if (matchedTokens.length === 0) continue;
+    let score = matchedTokens.length * 10;
+    const uttHits = [];
+    for (const u of m.utterances || []) {
+      const lower = String(u.text || '').toLowerCase();
+      const toks = matchedTokens.filter((t) => lower.includes(t));
+      if (toks.length) uttHits.push({ u, toks: toks.length, len: toks.join('').length });
+    }
+    for (const d of m.decisions || []) if (matchedTokens.some((t) => String(d.text || '').toLowerCase().includes(t))) score += 3;
+    for (const a of m.actionItems || []) if (matchedTokens.some((t) => String(a.text || '').toLowerCase().includes(t))) score += 3;
+    for (const o of m.openItems || []) if (matchedTokens.some((t) => String(o.text || '').toLowerCase().includes(t))) score += 2;
+    if (matchedTokens.some((t) => String(m.summary || '').toLowerCase().includes(t))) score += 3;
+    if (matchedTokens.some((t) => String(m.title || '').toLowerCase().includes(t))) score += 3;
+    uttHits.sort((a, b) => b.toks - a.toks || b.len - a.len || a.u.startSec - b.u.startSec);
+    for (const h of uttHits) score += 1 + h.toks;
+    hits.push({ m, score, matchedTokens, uttHits: uttHits.slice(0, 3) });
+  }
+  hits.sort((a, b) => b.score - a.score || (b.m.createdAt || 0) - (a.m.createdAt || 0));
+  if (hits.length === 0) {
+    return { answer: '회의록에서 질문과 맞는 내용을 찾지 못했습니다. (키워드 검색)', evidence: [] };
+  }
+  const evidence = [];
+  const lines = [`질문과 관련된 회의록 ${hits.length}건을 찾았습니다. (키워드 검색)`];
+  for (const hit of hits.slice(0, 5)) {
+    const { m } = hit;
+    lines.push('');
+    lines.push(`• ${m.title}${m.recordedLabel ? ` (${m.recordedLabel})` : ''} — ${hit.matchedTokens.join(', ')}`);
+    if (hit.uttHits.length) {
+      for (const h of hit.uttHits.slice(0, 2)) {
+        const quote = cleanText(h.u.text, 200);
+        lines.push(`   - [${formatClock(h.u.startSec)}] ${h.u.speaker || '화자'}: ${quote}`);
+        evidence.push({ meetingId: m.id, sec: toSec(h.u.startSec), speaker: h.u.speaker || '', quote });
+      }
+      continue;
+    }
+    // No transcript hit: cite the decision / action item that matched, if any.
+    const item = [...(m.decisions || []), ...(m.actionItems || []), ...(m.openItems || [])].find((it) =>
+      hit.matchedTokens.some((t) => String(it.text || '').toLowerCase().includes(t)),
+    );
+    if (item) {
+      const ev = Array.isArray(item.evidence) ? item.evidence.find((e) => Number.isFinite(Number(e?.sec))) : null;
+      lines.push(`   - ${cleanText(item.text, 200)}`);
+      evidence.push({
+        meetingId: m.id,
+        sec: ev ? toSec(ev.sec) : null,
+        speaker: '',
+        quote: cleanText(item.text, 300),
+      });
+    } else if (m.summary) {
+      lines.push(`   - ${cleanText(m.summary, 200)}`);
+      evidence.push({ meetingId: m.id, sec: null, speaker: '', quote: cleanText(m.summary, 300) });
+    }
+  }
+  return { answer: lines.join('\n'), evidence: evidence.slice(0, GLOBAL_ASK_MAX_REFERENCES) };
+}
+
 module.exports = {
   SUPPORTED_LANGS,
   MAX_LIVE_REPLY_CHARS,
@@ -984,6 +1242,9 @@ module.exports = {
   resummarizeWithGemini,
   askMeetingWithGemini,
   fallbackMeetingAnswer,
+  askAllMeetingsWithGemini,
+  fallbackGlobalAnswer,
+  buildGlobalMeetingContext,
   summarizeGroupWithGemini,
   buildMeetingAnalysisPrompt,
 };

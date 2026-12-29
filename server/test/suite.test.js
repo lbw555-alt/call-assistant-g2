@@ -114,6 +114,17 @@ function makeFakeGemini(overrides = {}) {
         }),
       );
     }
+    if (system.includes('전체 회의록에서')) {
+      if (overrides.globalAskFail) return jsonResponse({ error: { message: 'global ask boom' } }, 500);
+      return geminiOk(
+        JSON.stringify({
+          answer: overrides.globalAskAnswer || '제품 출시 회의에서 화자 2(이서연)가 오늘 오후 4시까지 제품 사진을 보내기로 했습니다.',
+          references: overrides.globalAskReferences || [
+            { meeting: 'M1', sec: 12, speaker: '화자 2', quote: '제품 사진은 제가 오늘 오후 4시까지 보내겠습니다.' },
+          ],
+        }),
+      );
+    }
     if (system.includes('여러 회의록을 묶어')) {
       return geminiOk(
         JSON.stringify({
@@ -960,6 +971,98 @@ test('POST /meetings/:id/ask answers with evidence timestamps; keyword fallback 
       assert.match(fb.data.answer, /관련 발언/);
     } finally {
       await failApp.close();
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('POST /suite/ask (기록몽): answers across every meeting with evidence; keyword fallback', async () => {
+  const app = await startApp();
+  try {
+    const m1 = await createMeetingByStream(app);
+    const m2 = await createMeetingByStream(app);
+    await app.req('PATCH', `/suite/meetings/${m1.id}`, { body: { title: '어린이집 상담 회의' } });
+    await app.req('PATCH', `/suite/meetings/${m2.id}`, { body: { title: '제품 출시 회의' } });
+
+    const r = await app.req('POST', '/suite/ask', { body: { question: '제품 사진은 누가 언제까지 보내?' } });
+    assert.equal(r.res.status, 200);
+    assert.equal(r.data.source, 'gemini');
+    assert.match(r.data.answer, /제품 사진/);
+    assert.equal(r.data.evidence.length, 1);
+    const ev = r.data.evidence[0];
+    assert.ok([m1.id, m2.id].includes(ev.meetingId));
+    assert.equal(ev.title, ev.meetingId === m2.id ? '제품 출시 회의' : '어린이집 상담 회의');
+    assert.equal(typeof ev.recordedAt, 'string');
+    assert.equal(ev.sec, 12);
+    assert.equal(ev.speaker, '화자 2');
+    assert.match(ev.quote, /제품 사진/);
+
+    // The prompt sent to Gemini carries every meeting's context (title, summary, transcript)
+    const call = app.fetchImpl.calls.at(-1);
+    assert.match(call.system, /전체 회의록에서/);
+    assert.match(call.prompt, /어린이집 상담 회의/);
+    assert.match(call.prompt, /제품 출시 회의/);
+    assert.match(call.prompt, /### \[M1\]/);
+    assert.match(call.prompt, /제품 사진은 제가 오늘 오후 4시까지 보내겠습니다/);
+    assert.match(call.prompt, /질문: 제품 사진은 누가 언제까지 보내\?/);
+
+    const bad = await app.req('POST', '/suite/ask', { body: { question: '   ' } });
+    assert.equal(bad.res.status, 400);
+    const noAuth = await app.req('POST', '/suite/ask', { body: { question: '제품' }, auth: false });
+    assert.equal(noAuth.res.status, 401);
+
+    // Gemini fails → keyword fallback (still 200)
+    const failApp = await startApp({ fetchImpl: makeFakeGemini({ globalAskFail: true }) });
+    try {
+      await createMeetingByStream(failApp);
+      const fb = await failApp.req('POST', '/suite/ask', { body: { question: '제품 사진' } });
+      assert.equal(fb.res.status, 200);
+      assert.equal(fb.data.source, 'fallback');
+      assert.match(fb.data.answer, /키워드 검색/);
+      assert.ok(fb.data.evidence.length >= 1);
+      assert.equal(fb.data.evidence[0].sec, 12);
+      assert.match(fb.data.evidence[0].quote, /제품 사진/);
+    } finally {
+      await failApp.close();
+    }
+
+    // No Gemini key → keyword fallback; empty DB → friendly answer
+    const noKeyApp = await startApp({ suiteGeminiApiKey: '' });
+    try {
+      const empty = await noKeyApp.req('POST', '/suite/ask', { body: { question: '어린이집 코약 얘기' } });
+      assert.equal(empty.res.status, 200);
+      assert.equal(empty.data.source, 'empty');
+      assert.equal(empty.data.evidence.length, 0);
+
+      await noKeyApp.req('POST', '/suite/backup/import', {
+        body: {
+          mode: 'merge',
+          data: {
+            meetings: [
+              {
+                id: 'mt_kids',
+                title: '어린이집 상담',
+                createdAt: Date.now(),
+                summary: '아이 기침과 코약 처방 이야기를 나눴다.',
+                utterances: [{ startSec: 5, speaker: '화자 1', text: '어린이집에서 코약을 처방받았어요.' }],
+              },
+            ],
+            groups: [],
+          },
+        },
+      });
+      const fb = await noKeyApp.req('POST', '/suite/ask', { body: { query: '어린이집 코약 얘기' } });
+      assert.equal(fb.res.status, 200);
+      assert.equal(fb.data.source, 'fallback');
+      assert.match(fb.data.answer, /어린이집 상담/);
+      assert.equal(fb.data.evidence[0].meetingId, 'mt_kids');
+      assert.equal(fb.data.evidence[0].title, '어린이집 상담');
+      assert.equal(fb.data.evidence[0].sec, 5);
+      assert.equal(fb.data.evidence[0].speaker, '화자 1');
+      assert.match(fb.data.evidence[0].quote, /코약/);
+    } finally {
+      await noKeyApp.close();
     }
   } finally {
     await app.close();

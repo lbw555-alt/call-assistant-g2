@@ -77,13 +77,19 @@
       <section id="tab-meetings" class="panel hidden">
         <div id="meetings-list-view">
           <div class="card search-card">
+            <div class="search-mode-row" role="group" aria-label="검색 방식">
+              <button type="button" class="chip on" id="btn-search-mode-keyword" data-search-mode="keyword">🔍 키워드 검색</button>
+              <button type="button" class="chip" id="btn-search-mode-ai" data-search-mode="ai">✨ AI로 내용 묻기 (기록몽)</button>
+            </div>
             <div class="search-row">
               <span class="search-ico" aria-hidden="true">🔍</span>
               <input id="meeting-search-input" type="search" placeholder="회의록 전체 검색 (제목·요약·대화록·화자)" autocomplete="off" enterkeyhint="search" />
               <button type="button" id="meeting-search-clear" class="ghost small hidden">지우기</button>
+              <button type="button" id="meeting-search-go" class="primary small hidden">묻기</button>
             </div>
             <div class="muted small" id="meeting-search-status"></div>
           </div>
+          <div id="ai-answer-card" class="card ai-answer-card hidden" aria-live="polite"></div>
           <div class="card">
             <h2>새 회의 녹음 올리기</h2>
             <div class="row wrap">
@@ -225,14 +231,29 @@
           <h2>공유 · 저장</h2>
           <button type="button" class="icon-btn" data-close-sheet aria-label="닫기">✕</button>
         </div>
-        <div class="sheet-list">
-          <button type="button" data-share="md">📄 회의록 Markdown 저장</button>
-          <button type="button" data-share="txt">📝 회의록 TXT 저장</button>
-          <button type="button" data-share="pdf">🖨️ 회의록 PDF(인쇄)</button>
-          <button type="button" data-share="system">🔗 공유하기</button>
-          <button type="button" data-share="copy">📋 요약 복사</button>
+        <div class="share-options">
+          <div class="share-opt-label">보낼 내용</div>
+          <div class="share-seg" id="share-content">
+            <label><input type="radio" name="share-content" value="topic" /><span>주제(요약·결정·할 일)만</span></label>
+            <label><input type="radio" name="share-content" value="transcript" /><span>대화록만</span></label>
+            <label><input type="radio" name="share-content" value="all" checked /><span>전체(주제+대화록)</span></label>
+          </div>
+          <div class="share-opt-label">표시 항목</div>
+          <div class="share-check-row">
+            <label class="share-check"><input type="checkbox" id="share-speakers" checked /> 화자 구분(별칭) 포함</label>
+            <label class="share-check"><input type="checkbox" id="share-times" checked /> 시간(00:30) 포함</label>
+          </div>
+          <div class="share-opt-label">미리보기</div>
+          <pre id="share-preview" class="share-preview"></pre>
         </div>
-        <p class="hint">대화록 탭에서 발언을 체크하면 선택한 발언만 공유·저장할 수 있어요.</p>
+        <div class="sheet-list">
+          <button type="button" data-share="copy">📋 복사</button>
+          <button type="button" data-share="system">🔗 앱으로 공유</button>
+          <button type="button" data-share="txt">📝 TXT 저장</button>
+          <button type="button" data-share="pdf">🖨️ PDF(인쇄)</button>
+          <button type="button" data-share="md">📄 회의록 Markdown 저장</button>
+        </div>
+        <p class="hint">옵션을 바꾸면 미리보기가 바로 바뀌고, 위 버튼들은 지금 미리보기 내용 그대로를 복사·공유·저장합니다.</p>
       </div>
     </div>
 
