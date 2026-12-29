@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * G2 Suite routes (`/suite/*`) — Live (AI 실시간 통화·양방향 통역) + 실전형 회의록
+ * G2 Suite routes (`/suite/*`) — Live (AI 대화) + 실전형 회의록 (전체 검색 포함)
  * + 모바일 웹 대시보드.
  *
  * Everything here is additive: existing routes (/calls, /pickle, /cal, /nh,
@@ -15,14 +15,17 @@
  *
  * Live (`/suite/live/*`)
  *   GET    /suite/live/state?afterSeq=&limit=   settings + messages (ascending)
- *   POST   /suite/live/text     { text, mode?: chat|translate, pair?, source? }
- *   POST   /suite/live/audio    audio (base64 JSON or raw body) + mode/pair
+ *   POST   /suite/live/text     { text, source? }  (mode defaults to chat)
+ *   POST   /suite/live/audio    audio (base64 JSON or raw body)
  *   POST   /suite/live/tts      { enabled? }  toggle/set phone TTS (glasses long-press)
- *   POST   /suite/live/settings { mode?, pair?, ttsEnabled? }
+ *   POST   /suite/live/settings { ttsEnabled? }  (legacy mode/pair still accepted)
  *   DELETE /suite/live/history
+ *   Note: the legacy `translate` mode is kept for API backward compatibility
+ *   only; the dashboard and glasses app no longer expose it and every call
+ *   that omits `mode` runs as `chat`.
  *
  * Meetings (`/suite/meetings/*`)
- *   GET    /suite/meetings
+ *   GET    /suite/meetings?q=keyword         list (q → full-text search with snippets)
  *   POST   /suite/meetings/upload            audio upload (JSON base64 or raw)
  *   POST   /suite/meetings/stream/start      { title?, mimeType?: audio/pcm, sampleRate? }
  *   POST   /suite/meetings/stream/:id/chunk  raw PCM / container chunk (30 s each)
@@ -667,6 +670,143 @@ function serializeLiveSettings(settings) {
   };
 }
 
+// ------------------------------------------------------------------ meeting search
+
+const SEARCH_MAX_TERMS = 6;
+const SEARCH_SNIPPET_LEN = 120;
+const SEARCH_MAX_MATCHES_PER_MEETING = 12;
+
+function searchTermsOf(query) {
+  const out = [];
+  for (const part of String(query || '').toLowerCase().split(/\s+/)) {
+    const term = part.trim();
+    if (term && !out.includes(term)) out.push(term);
+    if (out.length >= SEARCH_MAX_TERMS) break;
+  }
+  return out;
+}
+
+/** Trim a long text to a window around the first matching term. */
+function searchSnippet(text, terms) {
+  const raw = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+  const lower = raw.toLowerCase();
+  let idx = -1;
+  let hitLen = 0;
+  for (const term of terms) {
+    const i = lower.indexOf(term);
+    if (i !== -1 && (idx === -1 || i < idx)) {
+      idx = i;
+      hitLen = term.length;
+    }
+  }
+  if (idx === -1) return raw.slice(0, SEARCH_SNIPPET_LEN);
+  const before = 36;
+  const start = Math.max(0, idx - before);
+  const end = Math.min(raw.length, Math.max(idx + hitLen + 24, start + SEARCH_SNIPPET_LEN));
+  return `${start > 0 ? '…' : ''}${raw.slice(start, end)}${end < raw.length ? '…' : ''}`;
+}
+
+function firstEvidenceSec(item) {
+  const ev = Array.isArray(item?.evidence) ? item.evidence : [];
+  const found = ev.find((e) => Number.isFinite(num(e?.sec, NaN)));
+  return found ? num(found.sec, 0) : null;
+}
+
+function evidenceSpeaker(meeting, item, names) {
+  const ev = Array.isArray(item?.evidence) ? item.evidence : [];
+  for (const e of ev) {
+    if (!e || !e.utteranceId) continue;
+    const u = (meeting.utterances || []).find((x) => x.id === e.utteranceId);
+    if (u) return names.get(u.speaker) || u.speaker;
+  }
+  return null;
+}
+
+/**
+ * Full-text search over one meeting: title, folder (group) name, summary,
+ * decisions, action items, open items, speaker names and every transcript
+ * utterance. Case-insensitive; every whitespace-separated term must match
+ * somewhere in the meeting (AND). Returns matched snippets with timestamps.
+ */
+function searchMeeting(meeting, terms, { groupName = '' } = {}) {
+  if (!Array.isArray(terms) || terms.length === 0) return { matched: false, matchCount: 0, matches: [] };
+  const names = speakerNamesMap(meeting);
+  const speakerName = (id) => names.get(id) || id;
+  const decisions = meeting.decisions || [];
+  const actionItems = meeting.actionItems || [];
+  const openItems = meeting.openItems || [];
+  const utterances = meeting.utterances || [];
+  const speakers = meeting.speakers || [];
+
+  const haystackParts = [meeting.title, groupName, meeting.summary];
+  for (const d of decisions) haystackParts.push(d.text, d.owner, d.due);
+  for (const a of actionItems) haystackParts.push(a.text, a.owner, a.due);
+  for (const o of openItems) haystackParts.push(o.text);
+  for (const s of speakers) haystackParts.push(s.id, s.name, speakerName(s.id));
+  for (const u of utterances) haystackParts.push(u.text, u.speaker, speakerName(u.speaker));
+  const haystack = haystackParts.filter(Boolean).join('\n').toLowerCase();
+  if (!terms.every((t) => haystack.includes(t))) return { matched: false, matchCount: 0, matches: [] };
+
+  const all = [];
+  const add = (kind, label, text, extra = {}) => {
+    const raw = String(text || '').trim();
+    if (!raw) return;
+    const lower = raw.toLowerCase();
+    if (!terms.some((t) => lower.includes(t))) return;
+    all.push({
+      kind,
+      label,
+      text: searchSnippet(raw, terms),
+      sec: extra.sec ?? null,
+      speaker: extra.speaker || null,
+      utteranceId: extra.utteranceId || null,
+    });
+  };
+
+  add('title', '제목', meeting.title);
+  add('group', '묶음', groupName);
+  add('summary', '핵심 요약', meeting.summary);
+  for (const d of decisions) {
+    add('decision', '결정 사항', d.text, { sec: firstEvidenceSec(d), speaker: evidenceSpeaker(meeting, d, names) });
+  }
+  for (const a of actionItems) {
+    add('action', '할 일', [a.text, a.owner ? `담당 ${a.owner}` : '', a.due ? `기한 ${a.due}` : ''].filter(Boolean).join(' · '), {
+      sec: firstEvidenceSec(a),
+      speaker: evidenceSpeaker(meeting, a, names),
+    });
+  }
+  for (const o of openItems) {
+    add('open', '미결 사항', o.text, { sec: firstEvidenceSec(o), speaker: evidenceSpeaker(meeting, o, names) });
+  }
+  for (const s of speakers) {
+    const name = speakerName(s.id);
+    if (terms.some((t) => name.toLowerCase().includes(t) || String(s.id).toLowerCase().includes(t))) {
+      add('speaker', '화자', name);
+    }
+  }
+  for (const u of utterances) {
+    const name = speakerName(u.speaker);
+    const lowerText = String(u.text || '').toLowerCase();
+    const lowerName = name.toLowerCase();
+    if (!terms.some((t) => lowerText.includes(t) || lowerName.includes(t))) continue;
+    all.push({
+      kind: 'utterance',
+      label: '대화록',
+      text: searchSnippet(u.text, terms),
+      sec: Number.isFinite(num(u.startSec, NaN)) ? num(u.startSec, 0) : 0,
+      speaker: name,
+      utteranceId: u.id || null,
+    });
+  }
+
+  return {
+    matched: true,
+    matchCount: all.length,
+    matches: all.slice(0, SEARCH_MAX_MATCHES_PER_MEETING),
+  };
+}
+
 function isUtteranceExcluded(meeting, utterance) {
   return isExcludedBy(meeting, utterance, meeting.excluded);
 }
@@ -911,7 +1051,9 @@ function createSuiteRoutes(options = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) return sendError(res, 400, 'invalid_body');
     const text = str(body.text ?? body.question ?? body.message, 2000);
     if (!text) return sendError(res, 400, 'text_required', '텍스트를 입력하세요.');
-    const mode = VALID_LIVE_MODES.includes(body.mode) ? body.mode : db.live.settings.mode;
+    // Translation is retired: callers that omit `mode` always get a normal AI chat
+    // answer. An explicit legacy `mode: 'translate'` is still honoured.
+    const mode = VALID_LIVE_MODES.includes(body.mode) ? body.mode : 'chat';
     const [pa, pb] = resolvePair(body.pair || db.live.settings.pair);
     const pair = `${pa}-${pb}`;
     const source = str(body.source, 30) || 'web';
@@ -1000,7 +1142,8 @@ function createSuiteRoutes(options = {}) {
 
     const q = url.searchParams;
     const modeRaw = q.get('mode') ?? jsonBody?.mode;
-    const mode = VALID_LIVE_MODES.includes(modeRaw) ? modeRaw : db.live.settings.mode;
+    // Default to chat regardless of any legacy stored setting; explicit translate is kept for old clients.
+    const mode = VALID_LIVE_MODES.includes(modeRaw) ? modeRaw : 'chat';
     const [pa, pb] = resolvePair(q.get('pair') ?? jsonBody?.pair ?? db.live.settings.pair);
     const pair = `${pa}-${pb}`;
     const source = str(q.get('source') ?? jsonBody?.source, 30) || 'glasses';
@@ -2193,8 +2336,22 @@ function createSuiteRoutes(options = {}) {
     }
     if (sub.startsWith('/live/')) return sendError(res, 404, 'not_found');
 
-    // ---- meetings (list / upload / streaming)
+    // ---- meetings (list / search / upload / streaming)
     if (sub === '/meetings' && method === 'GET') {
+      const queryRaw = url.searchParams.get('q') ?? '';
+      const terms = searchTermsOf(str(queryRaw, 120));
+      if (terms.length > 0) {
+        const matched = [];
+        for (const m of db.meetings) {
+          const groupName = (db.groups.find((g) => Array.isArray(g.meetingIds) && g.meetingIds.includes(m.id)) || {}).name || '';
+          const result = searchMeeting(m, terms, { groupName });
+          if (!result.matched) continue;
+          const base = serializeMeeting(m, { full: false, audioExists: audioExists(m), groups: db.groups });
+          matched.push({ ...base, matches: result.matches, matchCount: result.matchCount });
+        }
+        matched.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        return sendJson(res, 200, { ok: true, count: matched.length, query: terms.join(' '), terms, meetings: matched });
+      }
       const list = [...db.meetings]
         .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
         .map((m) => serializeMeeting(m, { full: false, audioExists: audioExists(m), groups: db.groups }));

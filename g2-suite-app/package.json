@@ -1,8 +1,8 @@
 {
   "name": "g2-suite-app",
   "private": true,
-  "version": "0.1.0",
-  "description": "Blackbear G2 Suite — Live AI 통화·양방향 통역 + 실전형 회의록 for Even Realities G2",
+  "version": "0.1.1",
+  "description": "Blackbear G2 Suite — Live AI 대화 + 실전형 회의록 for Even Realities G2",
   "type": "module",
   "scripts": {
     "dev": "vite",

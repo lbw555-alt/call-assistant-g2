@@ -73,6 +73,7 @@ interface LiveRecording {
 }
 
 interface MeetingSession {
+  /** Empty while `streamStart` is still in flight; chunks buffer until it lands. */
   id: string
   bookmarks: Array<{ sec: number }>
   pending: Uint8Array[]
@@ -90,6 +91,7 @@ interface MeetingSession {
 
 const MAX_REBUILD_TEXT_CHARS = 1000
 const MAX_UPGRADE_TEXT_CHARS = 2000
+const ELAPSED_TICK_MS = 5000
 
 // Page layout (same proven layout as Call Secretary G2): a transparent
 // full-screen capture container (`evt`) receives every gesture and the visible
@@ -99,7 +101,6 @@ const MAIN_CONTAINER_NAME = 'main'
 const CAPTURE_CONTAINER_ID = 1
 const CAPTURE_CONTAINER_NAME = 'evt'
 
-const LOADING_TEXT = '백곰 G2 스위트\n\n서버 연결을 확인하는 중...'
 const SETUP_TEXT =
   '설정이 필요합니다.\n\n' +
   '휴대폰의 Even 앱에서 이 앱 화면을 열어\n' +
@@ -126,8 +127,8 @@ export class SuiteController {
   private livePages: string[] = ['']
   private livePageIndex = 0
   private liveRecording: LiveRecording | null = null
+  private pendingLiveRec: LiveRecording | null = null
   private liveThinking = false
-  private stoppingRecording = false
   private liveNotice: string | null = null
   private meetingNotice: string | null = null
   private meeting: MeetingSession | null = null
@@ -151,10 +152,13 @@ export class SuiteController {
   private pageCreated = false
   private lastRenderedContent: string | null = null
   private renderTimer: ReturnType<typeof setTimeout> | null = null
+  private renderRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private renderRetryCount = 0
   private renderQueued = false
   private renderRequested = false
   private bridgeChain: Promise<unknown> = Promise.resolve()
   private eventChain: Promise<void> = Promise.resolve()
+  private ttsChain: Promise<void> = Promise.resolve()
 
   constructor(options: SuiteControllerOptions) {
     this.bridge = options.bridge
@@ -170,11 +174,14 @@ export class SuiteController {
     if (this.started) return
     this.started = true
     this.unsubscribeHub = this.bridge.onEvenHubEvent((event) => this.onEvenHubEvent(event))
+    // Elapsed-time redraws every 5 s: 1 s upgrades competed with the PCM stream
+    // and the R1 ring's BLE traffic while recording. User actions still render
+    // immediately through scheduleRender().
     this.tickTimer = setInterval(() => {
       if (this.screen === 'meeting_recording' || this.screen === 'meeting_paused' || this.screen === 'meeting_confirm') {
         this.scheduleRender()
       }
-    }, 1000)
+    }, ELAPSED_TICK_MS)
 
     if (!isSettingsComplete(this.settings)) {
       this.screen = 'setup'
@@ -183,7 +190,9 @@ export class SuiteController {
       return
     }
 
-    this.screen = 'loading'
+    // Show the menu right away — never hold the first screen on a network call.
+    // The Live state is refreshed in the background.
+    this.screen = 'menu'
     this.emitStatus()
     await this.renderNow()
     void this.bootstrap()
@@ -196,8 +205,7 @@ export class SuiteController {
     } catch (err) {
       this.lastError = (err as Error)?.message ?? '서버 연결에 실패했습니다.'
     }
-    if (this.screen === 'loading') {
-      this.screen = 'menu'
+    if (this.started && this.screen === 'menu') {
       this.scheduleRender()
       this.emitStatus()
     }
@@ -213,7 +221,7 @@ export class SuiteController {
   }
 
   async applySettings(next: Settings): Promise<void> {
-    await this.cancelLiveRecording(false)
+    this.cancelLiveRecording(false)
     this.abortMeetingRecording()
     this.clearSavedPollTimer()
     this.settings = next
@@ -230,7 +238,8 @@ export class SuiteController {
       this.emitStatus()
       return
     }
-    this.screen = 'loading'
+    this.screen = 'menu'
+    this.menuIndex = 0
     this.scheduleRender()
     this.emitStatus()
     void this.bootstrap()
@@ -246,6 +255,10 @@ export class SuiteController {
       clearTimeout(this.flashTimer)
       this.flashTimer = null
     }
+    if (this.renderRetryTimer) {
+      clearTimeout(this.renderRetryTimer)
+      this.renderRetryTimer = null
+    }
     this.clearSavedPollTimer()
     if (this.liveRecording) {
       this.liveRecording = null
@@ -255,7 +268,7 @@ export class SuiteController {
       const id = this.meeting.id
       this.meeting = null
       void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
-      void this.client.streamCancel(id).catch(() => undefined)
+      if (id) void this.client.streamCancel(id).catch(() => undefined)
     }
     if (this.unsubscribeHub) {
       this.unsubscribeHub()
@@ -283,6 +296,11 @@ export class SuiteController {
   }
 
   // ------------------------------------------------------------------ events
+  //
+  // Everything inside `eventChain` is synchronous state work only. Network
+  // calls (streamStart, askLiveAudio, setTts, streamFinish, …) and even slow
+  // bridge calls are started in the background with `void ...` so the R1 ring,
+  // temple taps and scrolls are never stuck in a queue behind a cold server.
 
   private onEvenHubEvent(event: EvenHubEvent): void {
     // Audio frames must be consumed synchronously so no PCM chunk is lost.
@@ -295,7 +313,7 @@ export class SuiteController {
       })
   }
 
-  private async handleHubEvent(event: EvenHubEvent): Promise<void> {
+  private handleHubEvent(event: EvenHubEvent): void {
     if (event.menuItemClickEvent) return
     const sys = event.sysEvent
     const sysType = sys ? (sys.eventType ?? OsEventTypeList.CLICK_EVENT) : null
@@ -307,25 +325,39 @@ export class SuiteController {
     }
     if (sysType === OsEventTypeList.FOREGROUND_EXIT_EVENT) {
       this.abortMeetingRecording()
-      if (this.liveRecording) await this.cancelLiveRecording(true)
+      if (this.liveRecording) this.cancelLiveRecording(true)
       return
     }
     if (sysType === OsEventTypeList.FOREGROUND_ENTER_EVENT) {
+      this.renderRetryCount = 0
       this.scheduleRender()
       return
     }
     if (sysType === OsEventTypeList.DOUBLE_CLICK_EVENT || textType === OsEventTypeList.DOUBLE_CLICK_EVENT) {
-      await this.handleDoubleClick()
+      this.handleDoubleClick()
       return
     }
     if (sysType === OsEventTypeList.LONG_PRESS_EVENT || textType === OsEventTypeList.LONG_PRESS_EVENT) {
-      await this.handleLongPress()
+      this.handleLongPress()
       return
     }
     if (sysType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT || textType === OsEventTypeList.LONG_PRESS_RELEASE_EVENT) {
       return
     }
-    if (event.listEvent) return
+    if (event.listEvent) {
+      // This app draws plain text containers, not an OS list, so a listEvent is
+      // unexpected. If one arrives anyway (stale list page), treat its selected
+      // index as the menu cursor or as a tap, never drop it silently.
+      const idx = event.listEvent.currentSelectItemIndex
+      if (this.screen === 'menu' && typeof idx === 'number' && Number.isFinite(idx)) {
+        this.menuIndex = clamp(idx, 0, MENU_ITEMS.length - 1)
+        this.scheduleRender()
+        this.emitStatus()
+        return
+      }
+      this.handleClick()
+      return
+    }
     if (sysType === OsEventTypeList.SCROLL_TOP_EVENT || textType === OsEventTypeList.SCROLL_TOP_EVENT) {
       this.handleScroll(-1)
       return
@@ -335,28 +367,27 @@ export class SuiteController {
       return
     }
     if (sysType === OsEventTypeList.CLICK_EVENT || textType === OsEventTypeList.CLICK_EVENT) {
-      await this.handleClick()
+      this.handleClick()
     }
   }
 
-  private async handleClick(): Promise<void> {
+  private handleClick(): void {
     switch (this.screen) {
       case 'menu': {
         if (this.menuIndex === 0) this.enterLive('chat')
-        else if (this.menuIndex === 1) this.enterLive('translate')
         else this.enterMeeting()
         return
       }
       case 'live':
-        await this.startLiveRecording()
+        this.startLiveRecording()
         return
       case 'live_recording':
-        await this.finishLiveRecording()
+        this.finishLiveRecording()
         return
       case 'live_thinking':
         return
       case 'meeting':
-        await this.startMeetingRecording()
+        this.startMeetingRecording()
         return
       case 'meeting_recording':
       case 'meeting_paused':
@@ -378,18 +409,20 @@ export class SuiteController {
     }
   }
 
-  private async handleDoubleClick(): Promise<void> {
+  private handleDoubleClick(): void {
     switch (this.screen) {
       case 'menu':
-        await this.serialize(() => this.bridge.shutDownPageContainer(1))
+        void this.serialize(() => this.bridge.shutDownPageContainer(1)).catch(() => undefined)
         return
       case 'live':
         this.goMenu()
         return
       case 'live_recording':
-        await this.cancelLiveRecording(true)
+        this.cancelLiveRecording(true)
         return
       case 'live_thinking':
+        // Abandon waiting for the answer screen and go back to Live immediately.
+        this.liveThinking = false
         this.screen = 'live'
         this.scheduleRender()
         this.emitStatus()
@@ -415,19 +448,19 @@ export class SuiteController {
     }
   }
 
-  private async handleLongPress(): Promise<void> {
+  private handleLongPress(): void {
     switch (this.screen) {
       case 'live':
-        await this.toggleTts()
+        this.toggleTts()
         return
       case 'meeting_recording':
-        await this.pauseMeetingRecording()
+        this.pauseMeetingRecording()
         return
       case 'meeting_paused':
-        await this.resumeMeetingRecording()
+        this.resumeMeetingRecording()
         return
       case 'meeting_confirm':
-        await this.finishMeetingRecording()
+        this.finishMeetingRecording()
         return
       default:
         return
@@ -468,6 +501,10 @@ export class SuiteController {
     if (this.tickTimer) {
       clearInterval(this.tickTimer)
       this.tickTimer = null
+    }
+    if (this.renderRetryTimer) {
+      clearTimeout(this.renderRetryTimer)
+      this.renderRetryTimer = null
     }
     this.clearSavedPollTimer()
     if (this.liveRecording) {
@@ -512,30 +549,35 @@ export class SuiteController {
 
   // ------------------------------------------------------------------ Live
 
-  private async startLiveRecording(): Promise<void> {
+  private startLiveRecording(): void {
     if (this.liveRecording || this.liveThinking) return
-    this.liveRecording = { chunks: [], bytes: 0, source: 'glasses' }
+    const rec: LiveRecording = { chunks: [], bytes: 0, source: 'glasses' }
+    this.liveRecording = rec
     this.liveNotice = null
     this.screen = 'live_recording'
     this.scheduleRender()
     this.emitStatus()
+    void this.openMicForLive(rec)
+  }
+
+  private async openMicForLive(rec: LiveRecording): Promise<void> {
     try {
       let ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
-      if (!ok) {
+      if (!ok && this.liveRecording === rec) {
         ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Phone))
-        if (this.liveRecording) this.liveRecording.source = 'phone'
+        if (ok) rec.source = 'phone'
       }
-      if (!ok && this.liveRecording) {
+      if (!ok && this.liveRecording === rec) {
         this.liveRecording = null
-        this.screen = 'live'
+        if (this.screen === 'live_recording') this.screen = 'live'
         this.liveNotice = '마이크를 열 수 없습니다.'
         this.scheduleRender()
         this.emitStatus()
       }
     } catch {
-      if (this.liveRecording) {
+      if (this.liveRecording === rec) {
         this.liveRecording = null
-        this.screen = 'live'
+        if (this.screen === 'live_recording') this.screen = 'live'
         this.liveNotice = '마이크를 열 수 없습니다.'
         this.scheduleRender()
         this.emitStatus()
@@ -550,7 +592,7 @@ export class SuiteController {
     if (this.liveRecording && this.screen === 'live_recording') {
       this.liveRecording.chunks.push(copy)
       this.liveRecording.bytes += copy.length
-      if (this.liveRecording.bytes >= MAX_LIVE_BYTES) void this.finishLiveRecording()
+      if (this.liveRecording.bytes >= MAX_LIVE_BYTES) this.finishLiveRecording()
       return
     }
     const m = this.meeting
@@ -561,33 +603,36 @@ export class SuiteController {
     }
   }
 
-  private async finishLiveRecording(): Promise<void> {
-    if (!this.liveRecording || this.stoppingRecording) return
-    this.stoppingRecording = true
+  private finishLiveRecording(): void {
     const rec = this.liveRecording
+    if (!rec || this.pendingLiveRec === rec) return
     this.liveRecording = null
+    if (rec.bytes < MIN_LIVE_BYTES) {
+      if (this.screen === 'live_recording') this.screen = 'live'
+      this.liveNotice = '녹음이 너무 짧습니다.'
+      this.scheduleRender()
+      this.emitStatus()
+      void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
+      return
+    }
+
+    this.pendingLiveRec = rec
+    this.liveThinking = true
+    this.screen = 'live_thinking'
+    this.scheduleRender()
+    this.emitStatus()
+    void this.runLiveRequest(rec)
+  }
+
+  private async runLiveRequest(rec: LiveRecording): Promise<void> {
     try {
       await this.serialize(() => this.bridge.audioControl(false))
     } catch {
       /* ignore */
     }
-    if (rec.bytes < MIN_LIVE_BYTES) {
-      this.stoppingRecording = false
-      this.screen = 'live'
-      this.liveNotice = '녹음이 너무 짧습니다.'
-      this.scheduleRender()
-      this.emitStatus()
-      return
-    }
-
-    this.liveThinking = true
-    this.screen = 'live_thinking'
-    this.scheduleRender()
-    this.emitStatus()
-    const mode = this.liveMode
     try {
       const payload = encodePcmRecording(rec.chunks, PCM_SAMPLE_RATE)
-      const res = await this.client.askLiveAudio(payload, mode)
+      const res = await this.client.askLiveAudio(payload, 'chat')
       const additions: LiveMessage[] = []
       if (res.user.text) additions.push(res.user)
       if (res.reply.text) additions.push(res.reply)
@@ -609,19 +654,15 @@ export class SuiteController {
       this.scheduleRender()
       this.emitStatus()
     } finally {
-      this.stoppingRecording = false
+      if (this.pendingLiveRec === rec) this.pendingLiveRec = null
     }
   }
 
-  private async cancelLiveRecording(renderAfter: boolean): Promise<void> {
+  private cancelLiveRecording(renderAfter: boolean): void {
     const had = this.liveRecording !== null
     this.liveRecording = null
     if (had) {
-      try {
-        await this.serialize(() => this.bridge.audioControl(false))
-      } catch {
-        /* ignore */
-      }
+      void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
     }
     if (renderAfter && this.screen === 'live_recording') {
       this.screen = 'live'
@@ -630,17 +671,25 @@ export class SuiteController {
     this.emitStatus()
   }
 
-  private async toggleTts(): Promise<void> {
+  private toggleTts(): void {
     const next = !this.ttsEnabled
-    try {
-      const settings = await this.client.setTts(next)
-      this.ttsEnabled = settings.ttsEnabled
-      this.liveNotice = this.ttsEnabled ? '폰 TTS 켜짐' : '폰 TTS 꺼짐'
-    } catch (err) {
-      this.liveNotice = `TTS 전환 실패: ${(err as Error)?.message ?? '오류'}`
-    }
+    this.ttsEnabled = next
+    this.liveNotice = next ? '폰 TTS 켜짐' : '폰 TTS 꺼짐'
     this.scheduleRender()
     this.emitStatus()
+    // The HTTP call is queued off the event chain so a slow server never blocks the ring.
+    this.ttsChain = this.ttsChain.then(async () => {
+      try {
+        const settings = await this.client.setTts(next)
+        if (this.ttsEnabled === next) this.ttsEnabled = settings.ttsEnabled
+        this.liveNotice = this.ttsEnabled ? '폰 TTS 켜짐' : '폰 TTS 꺼짐'
+      } catch (err) {
+        if (this.ttsEnabled === next) this.ttsEnabled = !next
+        this.liveNotice = `TTS 전환 실패: ${(err as Error)?.message ?? '오류'}`
+      }
+      this.scheduleRender()
+      this.emitStatus()
+    })
   }
 
   // ------------------------------------------------------------------ Meeting recording
@@ -652,20 +701,11 @@ export class SuiteController {
     return m.accumulatedMs + (this.now() - m.resumedAt)
   }
 
-  private async startMeetingRecording(): Promise<void> {
+  private startMeetingRecording(): void {
     if (this.meeting) return
-    let id: string
-    try {
-      id = await this.client.streamStart(PCM_SAMPLE_RATE)
-    } catch (err) {
-      this.meetingNotice = `녹음 시작 실패: ${(err as Error)?.message ?? '오류'}`
-      this.scheduleRender()
-      this.emitStatus()
-      return
-    }
     const t = this.now()
     const session: MeetingSession = {
-      id,
+      id: '',
       bookmarks: [],
       pending: [],
       pendingBytes: 0,
@@ -684,27 +724,54 @@ export class SuiteController {
     this.screen = 'meeting_recording'
     this.scheduleRender()
     this.emitStatus()
+    void this.runStartMeeting(session)
+  }
+
+  private async runStartMeeting(session: MeetingSession): Promise<void> {
+    // Open the microphone first so no speech is lost while the stream is created.
+    let micOk = false
     try {
-      let ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
-      if (!ok) ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Phone))
-      if (!ok && this.meeting === session) {
-        this.meeting = null
-        this.screen = 'meeting'
-        this.meetingNotice = '마이크를 열 수 없습니다.'
-        void this.client.streamCancel(id).catch(() => undefined)
-        this.scheduleRender()
-        this.emitStatus()
+      micOk = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
+      if (!micOk && this.meeting === session) {
+        micOk = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Phone))
       }
     } catch {
-      if (this.meeting === session) {
-        this.meeting = null
-        this.screen = 'meeting'
-        this.meetingNotice = '마이크를 열 수 없습니다.'
+      micOk = false
+    }
+    if (this.meeting !== session) {
+      if (micOk) void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
+      return
+    }
+    if (!micOk) {
+      this.failMeetingStart(session, '마이크를 열 수 없습니다.')
+      return
+    }
+    try {
+      const id = await this.client.streamStart(PCM_SAMPLE_RATE)
+      if (this.meeting !== session) {
+        // Cancelled while the stream was being created.
         void this.client.streamCancel(id).catch(() => undefined)
-        this.scheduleRender()
-        this.emitStatus()
+        return
+      }
+      session.id = id
+      // Flush any PCM that was buffered while the stream id was in flight.
+      this.flushMeetingChunk(session)
+    } catch (err) {
+      if (this.meeting === session) {
+        this.failMeetingStart(session, `녹음 시작 실패: ${(err as Error)?.message ?? '오류'}`)
       }
     }
+  }
+
+  private failMeetingStart(session: MeetingSession, notice: string): void {
+    if (this.meeting === session) {
+      this.meeting = null
+      this.screen = 'meeting'
+      this.meetingNotice = notice
+      this.scheduleRender()
+      this.emitStatus()
+    }
+    void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
   }
 
   private addBookmark(): void {
@@ -722,44 +789,49 @@ export class SuiteController {
     }, 1650)
   }
 
-  private async pauseMeetingRecording(): Promise<void> {
+  private pauseMeetingRecording(): void {
     const m = this.meeting
     if (!m || m.paused || m.finishing) return
     m.accumulatedMs += this.now() - m.resumedAt
     m.paused = true
     this.flushMeetingChunk(m)
-    try {
-      await this.serialize(() => this.bridge.audioControl(false))
-    } catch {
-      /* ignore */
-    }
-    if (this.meeting === m && m.paused) {
-      this.screen = 'meeting_paused'
-      this.scheduleRender()
-      this.emitStatus()
-    }
+    this.screen = 'meeting_paused'
+    this.scheduleRender()
+    this.emitStatus()
+    void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
   }
 
-  private async resumeMeetingRecording(): Promise<void> {
+  private resumeMeetingRecording(): void {
     const m = this.meeting
     if (!m || !m.paused || m.finishing) return
+    // Resume optimistically; roll back if the microphone cannot be reopened.
+    m.resumedAt = this.now()
+    m.paused = false
+    this.meetingNotice = null
+    this.screen = 'meeting_recording'
+    this.scheduleRender()
+    this.emitStatus()
+    void this.runResumeMic(m)
+  }
+
+  private async runResumeMic(m: MeetingSession): Promise<void> {
+    let ok = false
     try {
-      let ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
+      ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Glasses))
       if (!ok) ok = await this.serialize(() => this.bridge.audioControl(true, AudioInputSource.Phone))
-      if (!ok) {
-        this.meetingNotice = '마이크를 열 수 없습니다.'
-        this.scheduleRender()
-        return
-      }
     } catch {
-      this.meetingNotice = '마이크를 열 수 없습니다.'
-      this.scheduleRender()
+      ok = false
+    }
+    if (this.meeting !== m || m.paused || m.finishing) {
+      // Paused / finished / exited while the mic was opening: make sure it is closed.
+      void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
       return
     }
-    if (this.meeting === m) {
-      m.resumedAt = this.now()
-      m.paused = false
-      this.screen = 'meeting_recording'
+    if (!ok) {
+      m.accumulatedMs += this.now() - m.resumedAt
+      m.paused = true
+      this.screen = 'meeting_paused'
+      this.meetingNotice = '마이크를 열 수 없습니다.'
       this.scheduleRender()
       this.emitStatus()
     }
@@ -784,30 +856,29 @@ export class SuiteController {
 
   private flushMeetingChunk(m: MeetingSession): void {
     if (m.pending.length === 0) return
-    const chunk = concatBytes(m.pending)
+    if (!m.id) return // stream id not ready yet — keep buffering PCM
+    const all = concatBytes(m.pending)
     m.pending = []
     m.pendingBytes = 0
-    m.chunkIndex += 1
-    const id = m.id
-    m.uploadChain = m.uploadChain.then(async () => {
-      try {
-        await this.client.streamChunk(id, chunk)
-      } catch (err) {
-        if (!m.uploadError) m.uploadError = (err as Error)?.message ?? '청크 업로드 실패'
-      }
-    })
+    for (let off = 0; off < all.length; off += MEETING_CHUNK_BYTES) {
+      const chunk = all.subarray(off, Math.min(off + MEETING_CHUNK_BYTES, all.length))
+      m.chunkIndex += 1
+      const id = m.id
+      m.uploadChain = m.uploadChain.then(async () => {
+        try {
+          await this.client.streamChunk(id, chunk)
+        } catch (err) {
+          if (!m.uploadError) m.uploadError = (err as Error)?.message ?? '청크 업로드 실패'
+        }
+      })
+    }
   }
 
-  private async finishMeetingRecording(): Promise<void> {
+  private finishMeetingRecording(): void {
     const m = this.meeting
     if (!m || m.finishing) return
     m.finishing = true
     const durationSec = Math.round((this.meetingElapsedMs() / 1000) * 10) / 10
-    try {
-      await this.serialize(() => this.bridge.audioControl(false))
-    } catch {
-      /* ignore */
-    }
 
     // 5초 이하 녹음은 저장하지 않고 스트림을 취소한다.
     if (durationSec <= MIN_MEETING_SECONDS) {
@@ -815,13 +886,41 @@ export class SuiteController {
       this.screen = 'meeting_discarded'
       this.scheduleRender()
       this.emitStatus()
-      void this.client.streamCancel(m.id).catch(() => undefined)
+      void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
+      if (m.id) void this.client.streamCancel(m.id).catch(() => undefined)
       return
     }
 
     this.screen = 'meeting_saving'
     this.scheduleRender()
     this.emitStatus()
+    void this.runFinishMeeting(m, durationSec)
+  }
+
+  private async runFinishMeeting(m: MeetingSession, durationSec: number): Promise<void> {
+    try {
+      await this.serialize(() => this.bridge.audioControl(false))
+    } catch {
+      /* ignore */
+    }
+
+    // The stream may still be starting (streamStart in flight); give it a moment.
+    if (!m.id) await this.waitForStreamId(m, 8000)
+    if (this.meeting !== m) return
+
+    if (!m.id) {
+      this.meeting = null
+      this.savedMeetingId = null
+      this.savedStatus = 'error'
+      this.savedError = '녹음 시작을 기다리다 시간이 초과되었습니다.'
+      this.savedPages = this.buildSavedPages()
+      this.savedPageIndex = 0
+      this.screen = 'meeting_saved'
+      this.scheduleRender()
+      this.emitStatus()
+      return
+    }
+
     this.flushMeetingChunk(m)
     try {
       await m.uploadChain
@@ -862,12 +961,19 @@ export class SuiteController {
     }
   }
 
+  private async waitForStreamId(m: MeetingSession, timeoutMs: number): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while (!m.id && this.meeting === m && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+  }
+
   private abortMeetingRecording(): void {
     const m = this.meeting
     if (!m) return
     this.meeting = null
     void this.serialize(() => this.bridge.audioControl(false)).catch(() => undefined)
-    void this.client.streamCancel(m.id).catch(() => undefined)
+    if (m.id) void this.client.streamCancel(m.id).catch(() => undefined)
   }
 
   // ------------------------------------------------------------------ saved meeting polling
@@ -933,14 +1039,13 @@ export class SuiteController {
   // ------------------------------------------------------------------ rendering
 
   private liveHeader(): string {
-    const modeLabel = this.liveMode === 'translate' ? 'Live · 한↔영 통역' : 'Live · 일반 대화'
-    return `${modeLabel} [${this.ttsEnabled ? 'TTS ON' : 'TTS OFF'}]`
+    return `Live · AI 대화 [${this.ttsEnabled ? 'TTS ON' : 'TTS OFF'}]`
   }
 
   private computeScreenContent(): string {
     switch (this.screen) {
       case 'loading':
-        return LOADING_TEXT
+        return '백곰 G2 스위트\n\n연결하는 중...'
       case 'setup':
         return SETUP_TEXT
       case 'menu': {
@@ -958,7 +1063,7 @@ export class SuiteController {
         return `${header}\n${SEPARATOR}\n${pages[idx] ?? ''}\n${footer}`
       }
       case 'live_recording': {
-        const header = truncateToWidth(this.liveMode === 'translate' ? '통역 녹음 중 [듣는 중]' : '대화 녹음 중 [듣는 중]', WRAP_WIDTH)
+        const header = truncateToWidth('대화 녹음 중 [듣는 중]', WRAP_WIDTH)
         return `${header}\n${SEPARATOR}\n지금 말씀하세요.\n\n탭: 말하기 끝내기\n두 번 탭: 취소\n${truncateToWidth('최대 30초까지 녹음돼요', WRAP_WIDTH)}`
       }
       case 'live_thinking': {
@@ -1098,6 +1203,25 @@ export class SuiteController {
     }, 60)
   }
 
+  /** The visible container failed: recreate the whole page on the next render. */
+  private recoverPage(): void {
+    this.pageCreated = false
+    this.lastRenderedContent = null
+    this.scheduleRenderRetry()
+  }
+
+  private scheduleRenderRetry(): void {
+    if (this.renderRetryTimer) return
+    if (!this.started) return
+    if (this.renderRetryCount >= 8) return
+    this.renderRetryCount += 1
+    this.renderRetryTimer = setTimeout(() => {
+      this.renderRetryTimer = null
+      if (!this.started) return
+      this.scheduleRender()
+    }, 500)
+  }
+
   private async renderNow(): Promise<void> {
     if (this.renderQueued) {
       this.renderRequested = true
@@ -1117,22 +1241,41 @@ export class SuiteController {
   private async renderOnce(): Promise<void> {
     const content = this.computeScreenContent()
     await this.serialize(async () => {
-      if (!this.pageCreated) {
-        const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(content))
-        if (result !== StartUpPageCreateResult.success) {
-          console.error('[g2-suite] createStartUpPageContainer failed', result)
+      try {
+        if (!this.pageCreated) {
+          const result = await this.bridge.createStartUpPageContainer(this.buildCreateContainer(content))
+          if (result !== StartUpPageCreateResult.success) {
+            // Leave pageCreated false so the next (retried) render tries again.
+            console.error('[g2-suite] createStartUpPageContainer failed', result)
+            this.scheduleRenderRetry()
+            return
+          }
+          this.pageCreated = true
+          this.renderRetryCount = 0
+          this.lastRenderedContent = content
+          if (content.length > MAX_REBUILD_TEXT_CHARS) {
+            const ok = await this.upgradeMainText(content)
+            if (!ok) {
+              console.error('[g2-suite] initial textContainerUpgrade failed — rebuilding page')
+              this.recoverPage()
+            }
+          }
           return
         }
-        this.pageCreated = true
-        this.lastRenderedContent = content
-        if (content.length > MAX_REBUILD_TEXT_CHARS) {
-          await this.upgradeMainText(content)
+        if (content === this.lastRenderedContent) return
+        const ok = await this.upgradeMainText(content)
+        if (ok) {
+          this.lastRenderedContent = content
+          this.renderRetryCount = 0
+        } else {
+          // The container is gone (page closed / expired): rebuild it on retry.
+          console.error('[g2-suite] textContainerUpgrade failed — rebuilding page')
+          this.recoverPage()
         }
-        return
+      } catch (err) {
+        console.error('[g2-suite] render bridge error', err)
+        this.recoverPage()
       }
-      if (content === this.lastRenderedContent) return
-      const ok = await this.upgradeMainText(content)
-      if (ok) this.lastRenderedContent = content
     })
   }
 }

@@ -9,6 +9,7 @@ import {
   wrapLines,
   MAX_BODY_BYTES,
   MAX_BODY_LINES,
+  MENU_ITEMS,
   WRAP_WIDTH,
 } from './format'
 import {
@@ -62,6 +63,7 @@ describe('format helpers', () => {
     const messages: LiveMessage[] = [
       msg({ seq: 1, role: 'user', text: '오늘 일정 알려줘' }),
       msg({ seq: 2, role: 'assistant', text: '오전에 회의 하나 있어요.', speak: true }),
+      // legacy translate-mode messages still render as a normal conversation
       msg({ seq: 3, role: 'user', text: '안녕하세요', mode: 'translate' }),
       msg({ seq: 4, role: 'assistant', text: 'Hello.', mode: 'translate', lang: 'en', speak: true }),
     ]
@@ -69,9 +71,14 @@ describe('format helpers', () => {
     const all = pages.join('\n')
     expect(all).toContain('[나] 오늘 일정 알려줘')
     expect(all).toContain('[백곰] 오전에 회의 하나 있어요.')
-    expect(all).toContain('[말함] 안녕하세요')
-    expect(all).toContain('[통역] Hello.')
+    expect(all).toContain('[나] 안녕하세요')
+    expect(all).toContain('[백곰] Hello.')
+    expect(all).not.toContain('통역')
     expect(buildLivePages([])[0]).toContain('아직 대화가 없습니다.')
+  })
+
+  it('has only two menu items — Live AI chat and meeting recording (no translation)', () => {
+    expect([...MENU_ITEMS]).toEqual(['Live · AI 대화', '회의록 녹음'])
   })
 
   it('builds paginated pages from a long summary text', () => {

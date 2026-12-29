@@ -102,6 +102,15 @@ async function waitFor(check: () => boolean, timeoutMs = 5000, label = 'conditio
   throw new Error(`timed out waiting for ${label}`)
 }
 
+async function waitForAsync(check: () => Promise<boolean>, timeoutMs = 5000, label = 'async condition'): Promise<void> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (await check()) return
+    await new Promise((r) => setTimeout(r, 30))
+  }
+  throw new Error(`timed out waiting for ${label}`)
+}
+
 // ------------------------------------------------------------------ fake gemini + server
 
 function geminiOk(text: string): Response {
@@ -232,21 +241,26 @@ async function scrollUp(bridge: FakeBridge): Promise<void> {
 // ------------------------------------------------------------------ tests
 
 describe('SuiteController with the real suite server', () => {
-  it('starts at the menu, scrolls the 3 items, and exits with double tap', async () => {
+  it('starts at the two-item menu right away, scrolls, and exits with double tap', async () => {
     const server = await startServer()
     cleanups.push(server.close)
     const { bridge, controller } = makeController(server.base)
+    const t0 = Date.now()
     await controller.start()
+    // Menu appears without waiting for the server's Live state
+    expect(Date.now() - t0).toBeLessThan(1500)
+    expect(controller.getStatus().screen).toBe('menu')
     await waitFor(
-      () => controller.getStatus().screen === 'menu' && bridge.content.includes('▶ 1. Live · 일반 대화'),
+      () => controller.getStatus().screen === 'menu' && bridge.content.includes('▶ 1. Live · AI 대화'),
       5000,
       'menu',
     )
 
     expectScreenFits(bridge.content)
-    expect(bridge.content).toContain('▶ 1. Live · 일반 대화')
-    expect(bridge.content).toContain('  2. Live · 한↔영 통역')
-    expect(bridge.content).toContain('  3. 회의록 녹음')
+    expect(bridge.content).toContain('▶ 1. Live · AI 대화')
+    expect(bridge.content).toContain('  2. 회의록 녹음')
+    // translation menu is gone
+    expect(bridge.content).not.toContain('통역')
     // invisible capture layer exists
     expect(bridge.capture?.isEventCapture).toBe(1)
     expect(bridge.capture?.content).toBe(' ')
@@ -254,11 +268,9 @@ describe('SuiteController with the real suite server', () => {
     await scrollDown(bridge)
     await waitFor(() => controller.getStatus().menuIndex === 1 && bridge.content.includes('▶ 2.'), 2000, 'menu 2')
     await scrollDown(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 2 && bridge.content.includes('▶ 3.'), 2000, 'menu 3')
-    await scrollDown(bridge)
-    expect(controller.getStatus().menuIndex).toBe(2)
+    expect(controller.getStatus().menuIndex).toBe(1) // clamped at the last item
     await scrollUp(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 1, 2000, 'menu back')
+    await waitFor(() => controller.getStatus().menuIndex === 0, 2000, 'menu back')
     expectScreenFits(bridge.content)
 
     await doubleClick(bridge)
@@ -281,10 +293,10 @@ describe('SuiteController with the real suite server', () => {
     const { bridge, controller } = makeController(server.base)
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'menu', 5000, 'menu')
-    // tap item 0 → Live 일반 대화
+    // tap item 0 → Live AI 대화
     await click(bridge)
     await waitFor(
-      () => controller.getStatus().screen === 'live' && bridge.content.includes('Live · 일반 대화') && / \d+\/\d+/.test(bridge.content),
+      () => controller.getStatus().screen === 'live' && bridge.content.includes('Live · AI 대화') && / \d+\/\d+/.test(bridge.content),
       4000,
       'live screen with history pages',
     )
@@ -297,20 +309,22 @@ describe('SuiteController with the real suite server', () => {
 
     // scroll up shows an older page
     await scrollUp(bridge)
-    await waitFor(() => bridge.content.startsWith(`Live · 일반 대화 [TTS OFF] ${totalPages - 1}/${totalPages}`), 2000, 'older page')
+    await waitFor(() => bridge.content.startsWith(`Live · AI 대화 [TTS OFF] ${totalPages - 1}/${totalPages}`), 2000, 'older page')
     expectScreenFits(bridge.content)
     await scrollDown(bridge)
-    await waitFor(() => bridge.content.startsWith(`Live · 일반 대화 [TTS OFF] ${totalPages}/${totalPages}`), 2000, 'latest page')
+    await waitFor(() => bridge.content.startsWith(`Live · AI 대화 [TTS OFF] ${totalPages}/${totalPages}`), 2000, 'latest page')
 
-    // tap → record
+    // tap → record (screen switches immediately, mic opens in the background)
     await click(bridge)
     await waitFor(() => controller.getStatus().screen === 'live_recording' && bridge.content.includes('지금 말씀하세요'), 3000, 'live recording')
     expectScreenFits(bridge.content)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === true, 2000, 'mic open')
     expect(bridge.audioControlCalls.at(-1)).toEqual({ isOpen: true, source: 'glasses' }) // AudioInputSource.Glasses
 
     emitPcm(bridge, 1)
-    // tap again → send
+    // tap again → send (thinking screen immediate, answer arrives later)
     await click(bridge)
+    await waitFor(() => controller.getStatus().screen === 'live_thinking', 1000, 'thinking screen')
     await waitFor(
       () => controller.getStatus().screen === 'live' && bridge.content.includes('백곰') && bridge.content.includes('오늘은 맑고 추워요.'),
       6000,
@@ -327,64 +341,132 @@ describe('SuiteController with the real suite server', () => {
     expect(last[1].text).toBe('오늘은 맑고 추워요.')
     expect(last[1].mode).toBe('chat')
 
-    // long press toggles phone TTS (server + header)
+    // long press toggles phone TTS (optimistic header + server persistence)
     await longPress(bridge)
-    await waitFor(() => controller.getStatus().ttsEnabled === true && bridge.content.includes('TTS ON'), 3000, 'tts on')
-    expect((await serverJson(server.base, '/suite/live/state')).settings.ttsEnabled).toBe(true)
+    await waitFor(() => controller.getStatus().ttsEnabled === true && bridge.content.includes('TTS ON'), 1000, 'tts on')
+    await waitForAsync(
+      async () => (await serverJson(server.base, '/suite/live/state')).settings.ttsEnabled === true,
+      3000,
+      'server tts on',
+    )
     expectScreenFits(bridge.content)
     await longPress(bridge)
-    await waitFor(() => controller.getStatus().ttsEnabled === false && bridge.content.includes('TTS OFF'), 3000, 'tts off')
+    await waitFor(() => controller.getStatus().ttsEnabled === false && bridge.content.includes('TTS OFF'), 1000, 'tts off')
+    await waitForAsync(
+      async () => (await serverJson(server.base, '/suite/live/state')).settings.ttsEnabled === false,
+      3000,
+      'server tts off',
+    )
 
     // double tap → back to menu
     await doubleClick(bridge)
     await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'back to menu')
   })
 
-  it('Live translation (한↔영): menu item 2, tap-to-talk returns translation with 통역 label', async () => {
+  it('R1 ring input stays responsive while slow HTTP calls are in flight (eventChain never blocks)', async () => {
     const server = await startServer()
     cleanups.push(server.close)
-    const { bridge, controller } = makeController(server.base)
+
+    // Delay the state / Live / stream HTTP calls the glasses app makes to the server
+    const realFetch = globalThis.fetch
+    const SLOW_MS = 900
+    const isSlowPath = (url: string) =>
+      /\/suite\/(live\/(state|tts|audio)|meetings\/stream\/(start|finish))/.test(url)
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : String(input?.url ?? input)
+      if (isSlowPath(url)) await new Promise((r) => setTimeout(r, SLOW_MS))
+      return realFetch(input, init)
+    }) as typeof fetch
+    cleanups.push(() => {
+      globalThis.fetch = realFetch
+    })
+
+    const clock = { v: 3_000_000 }
+    const { bridge, controller } = makeController(server.base, { now: () => clock.v })
+
+    // 1) Boot: the menu is on screen right away, before the slow /live/state answers
+    const t0 = Date.now()
     await controller.start()
-    await waitFor(() => controller.getStatus().screen === 'menu', 5000, 'menu')
-
+    expect(Date.now() - t0).toBeLessThan(SLOW_MS - 100)
+    expect(controller.getStatus().screen).toBe('menu')
+    expect(bridge.content).toContain('▶ 1. Live · AI 대화')
+    // the ring cursor keeps scrolling while the state refresh is still pending
     await scrollDown(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 1, 2000, 'menu 2')
-    await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'live' && controller.getStatus().liveMode === 'translate', 3000, 'translate live')
-    await waitFor(() => bridge.content.includes('Live · 한↔영 통역'), 2000, 'translate header')
+    await waitFor(() => controller.getStatus().menuIndex === 1, 300, 'scroll during boot refresh')
+    await scrollUp(bridge)
+    await waitFor(() => controller.getStatus().menuIndex === 0, 300, 'scroll back')
 
+    // 2) Live: every screen change is immediate; a slow answer never freezes the ring
     await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'live_recording', 3000, 'recording')
+    await waitFor(() => controller.getStatus().screen === 'live', 300, 'live immediately')
+    await new Promise((r) => setTimeout(r, SLOW_MS + 200)) // let the slow state refresh land
+    await click(bridge)
+    await waitFor(() => controller.getStatus().screen === 'live_recording', 300, 'recording immediately')
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === true, 2000, 'mic open')
     emitPcm(bridge, 1)
     await click(bridge)
-    await waitFor(
-      () => controller.getStatus().screen === 'live' && bridge.content.includes('Please call a taxi.') && bridge.content.includes('택시를 불러 주세요.'),
-      6000,
-      'translation reply',
+    await waitFor(() => controller.getStatus().screen === 'live_thinking', 300, 'thinking immediately')
+    // The answer HTTP call is still in flight (SLOW_MS) — a double tap must work right now
+    const t1 = Date.now()
+    await doubleClick(bridge)
+    await waitFor(() => controller.getStatus().screen === 'live', 300, 'back to live while pending')
+    expect(Date.now() - t1).toBeLessThan(400)
+    // …and the slow answer still lands in the conversation
+    await waitFor(() => bridge.content.includes('오늘은 맑고 추워요.'), SLOW_MS + 5000, 'slow answer arrives')
+    expect(controller.getStatus().screen).toBe('live')
+    expect(bridge.content).toContain('[나] 오늘 날씨 어때?')
+    const live = await serverJson(server.base, '/suite/live/state')
+    expect(live.messages.at(-1).mode).toBe('chat')
+
+    // 3) TTS long press flips the header at once; the server is updated in the background
+    await longPress(bridge)
+    await waitFor(() => controller.getStatus().ttsEnabled === true && bridge.content.includes('TTS ON'), 300, 'optimistic TTS header')
+    await waitForAsync(
+      async () => (await serverJson(server.base, '/suite/live/state')).settings.ttsEnabled === true,
+      SLOW_MS + 3000,
+      'server tts persisted',
     )
-    expectScreenFits(bridge.content)
-    expect(bridge.content).toContain('[말함] 택시를 불러 주세요.')
-    expect(bridge.content).toContain('[통역] Please call a taxi.')
+    await longPress(bridge)
+    await waitForAsync(
+      async () => (await serverJson(server.base, '/suite/live/state')).settings.ttsEnabled === false,
+      SLOW_MS + 3000,
+      'server tts off persisted',
+    )
 
-    const state = await serverJson(server.base, '/suite/live/state')
-    const last = state.messages.slice(-2)
-    expect(last[0].mode).toBe('translate')
-    expect(last[0].text).toBe('택시를 불러 주세요.')
-    expect(last[1].text).toBe('Please call a taxi.')
-    expect(last[1].lang).toBe('en')
-    expect(last[1].speak).toBe(true)
-
-    // double tap in live → menu; double tap in live_recording cancels without sending
+    // 4) Meeting start while stream/start is slow: recording screen is immediate and early PCM is buffered
+    await doubleClick(bridge)
+    await waitFor(() => controller.getStatus().screen === 'menu', 300, 'menu')
+    await scrollDown(bridge)
+    await waitFor(() => controller.getStatus().menuIndex === 1, 300, 'menu 2')
     await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'live_recording', 3000, 'recording again')
+    await waitFor(() => controller.getStatus().screen === 'meeting', 300, 'meeting')
+    const t2 = Date.now()
+    await click(bridge)
+    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 300, 'meeting recording immediately')
+    expect(Date.now() - t2).toBeLessThan(400)
+    // 10 s of PCM arrives while stream/start is still in flight
+    clock.v += 10_000
+    emitPcm(bridge, 10)
+    expect(controller.getStatus().screen).toBe('meeting_recording')
+    await waitForAsync(async () => (await serverJson(server.base, '/suite/meetings')).count === 1, SLOW_MS + 3000, 'stream created')
+    // the ring still works during recording: tap = bookmark
+    clock.v += 2_000
+    await click(bridge)
+    await waitFor(() => controller.getStatus().bookmarks === 1, 300, 'bookmark during recording')
     await doubleClick(bridge)
-    await waitFor(() => controller.getStatus().screen === 'live', 2000, 'cancelled recording')
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(false)
-    expect((await serverJson(server.base, '/suite/live/state')).messages.length).toBe(2)
-
-    await doubleClick(bridge)
-    await waitFor(() => controller.getStatus().screen === 'menu', 2000, 'menu again')
-  })
+    await waitFor(() => controller.getStatus().screen === 'meeting_confirm', 300, 'confirm immediately')
+    await longPress(bridge)
+    await waitFor(() => controller.getStatus().screen === 'meeting_saving', 300, 'saving immediately')
+    await waitFor(() => controller.getStatus().screen === 'meeting_saved', SLOW_MS * 2 + 5000, 'saved')
+    await waitFor(() => controller.getStatus().savedStatus === 'done', 6000, 'analysis done')
+    const list = await serverJson(server.base, '/suite/meetings')
+    const detail = (await serverJson(server.base, `/suite/meetings/${list.meetings[0].id}`)).meeting
+    expect(Math.abs(detail.durationSec - 10)).toBeLessThan(0.2)
+    expect(detail.bookmarkCount).toBe(1)
+    expect(detail.bookmarks[0].sec).toBeCloseTo(10, 1)
+    // all 10 s of PCM captured before stream/start answered were kept
+    expect(detail.audioBytes).toBe(44 + 10 * 32000)
+  }, 30000)
 
   it('meeting recording: tap start, bookmark, pause/resume, confirm, save via 30 s chunks', async () => {
     const server = await startServer()
@@ -394,20 +476,20 @@ describe('SuiteController with the real suite server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'menu', 5000, 'menu')
 
-    // menu item 3 → 회의록 녹음
+    // menu item 2 → 회의록 녹음
     await scrollDown(bridge)
-    await scrollDown(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 2, 2000, 'menu 3')
+    await waitFor(() => controller.getStatus().menuIndex === 1, 2000, 'menu 2')
     await click(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting' && bridge.content.includes('탭: 새 녹음 시작'), 2000, 'meeting start screen')
     expectScreenFits(bridge.content)
 
-    // tap → start recording (stream/start)
+    // tap → start recording (screen is immediate; stream/start runs in the background)
     await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 4000, 'meeting recording')
+    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 1000, 'meeting recording screen')
     await waitFor(() => bridge.content.includes('회의 녹음 중 00:00'), 2000, 'recording header')
     expectScreenFits(bridge.content)
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(true)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === true, 2000, 'mic open')
+    await waitForAsync(async () => (await serverJson(server.base, '/suite/meetings')).count === 1, 4000, 'stream created')
 
     const list = await serverJson(server.base, '/suite/meetings')
     expect(list.count).toBe(1)
@@ -445,7 +527,7 @@ describe('SuiteController with the real suite server', () => {
     await longPress(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting_paused' && bridge.content.includes('회의 일시정지 00:35'), 3000, 'paused')
     expectScreenFits(bridge.content)
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(false)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === false, 2000, 'mic closed on pause')
     expect(bridge.content).toContain('길게: 녹음 재개')
 
     // 100 s pass while paused (must NOT count toward duration)
@@ -453,7 +535,7 @@ describe('SuiteController with the real suite server', () => {
     // long press → resume
     await longPress(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting_recording', 3000, 'resumed')
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(true)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === true, 2000, 'mic reopened on resume')
 
     // 5 more seconds (total 40 s)
     clock.v += 5_000
@@ -473,6 +555,7 @@ describe('SuiteController with the real suite server', () => {
     await doubleClick(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting_confirm', 2000, 'confirm again')
     await longPress(bridge)
+    await waitFor(() => controller.getStatus().screen === 'meeting_saving', 1000, 'saving screen')
     await waitFor(() => controller.getStatus().screen === 'meeting_saved', 5000, 'saved screen')
 
     // wait for the saved-meeting poller to pick up the AI summary
@@ -505,20 +588,23 @@ describe('SuiteController with the real suite server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'menu', 5000, 'menu')
     await scrollDown(bridge)
-    await scrollDown(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 2, 2000, 'menu 3')
+    await waitFor(() => controller.getStatus().menuIndex === 1, 2000, 'menu 2')
     await click(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting', 2000, 'meeting')
     await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 4000, 'recording')
-    expect((await serverJson(server.base, '/suite/meetings')).count).toBe(1)
+    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 1000, 'recording screen')
+    await waitForAsync(async () => (await serverJson(server.base, '/suite/meetings')).count === 1, 4000, 'stream created')
 
     clock.v += 5_000 // exactly 5 s → discarded (5초 이하)
     emitPcm(bridge, 5)
     await doubleClick(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting_confirm', 2000, 'confirm')
     await longPress(bridge)
-    await waitFor(() => controller.getStatus().screen === 'meeting_discarded', 3000, 'discarded screen')
+    await waitFor(
+      () => controller.getStatus().screen === 'meeting_discarded' && bridge.content.includes('5초 이하 녹음은'),
+      3000,
+      'discarded screen',
+    )
     expectScreenFits(bridge.content)
     expect(bridge.content).toContain('5초 이하 녹음은')
     expect(bridge.content).toContain('저장하지 않았어요')
@@ -530,7 +616,7 @@ describe('SuiteController with the real suite server', () => {
       await new Promise((r) => setTimeout(r, 30))
     }
     expect((await serverJson(server.base, '/suite/meetings')).count).toBe(0)
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(false)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === false, 2000, 'mic closed after discard')
 
     // tap → back to the meeting start screen; double tap → menu
     await click(bridge)
@@ -546,13 +632,12 @@ describe('SuiteController with the real suite server', () => {
     await controller.start()
     await waitFor(() => controller.getStatus().screen === 'menu', 5000, 'menu')
     await scrollDown(bridge)
-    await scrollDown(bridge)
-    await waitFor(() => controller.getStatus().menuIndex === 2, 2000, 'menu 3')
+    await waitFor(() => controller.getStatus().menuIndex === 1, 2000, 'menu 2')
     await click(bridge)
     await waitFor(() => controller.getStatus().screen === 'meeting', 2000, 'meeting')
     await click(bridge)
-    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 4000, 'recording')
-    expect((await serverJson(server.base, '/suite/meetings')).count).toBe(1)
+    await waitFor(() => controller.getStatus().screen === 'meeting_recording', 1000, 'recording screen')
+    await waitForAsync(async () => (await serverJson(server.base, '/suite/meetings')).count === 1, 4000, 'stream created')
 
     bridge.emit({ sysEvent: { eventType: OsEventTypeList.FOREGROUND_EXIT_EVENT } })
     const start = Date.now()
@@ -561,7 +646,7 @@ describe('SuiteController with the real suite server', () => {
       await new Promise((r) => setTimeout(r, 30))
     }
     expect((await serverJson(server.base, '/suite/meetings')).count).toBe(0)
-    expect(bridge.audioControlCalls.at(-1)?.isOpen).toBe(false)
+    await waitFor(() => bridge.audioControlCalls.at(-1)?.isOpen === false, 2000, 'mic closed on exit')
     expect(controller.getStatus().recording).toBe(false)
   })
 

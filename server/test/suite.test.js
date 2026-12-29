@@ -842,6 +842,99 @@ test('meeting detail includes group folder info (묶음명 · 회차) when the m
   }
 });
 
+test('GET /suite/meetings?q= searches title, folder, summary, decisions, to-dos, open items, speakers and transcript', async () => {
+  const app = await startApp();
+  try {
+    const m1 = await createMeetingByStream(app);
+    const m2 = await createMeetingByStream(app);
+    await app.req('PATCH', `/suite/meetings/${m2.id}`, { body: { title: 'Product Launch Review' } });
+    await app.req('PATCH', `/suite/meetings/${m1.id}/speakers`, {
+      body: { speakers: [{ id: '화자 2', name: '이서연' }] },
+    });
+    const group = await app.req('POST', '/suite/groups', { body: { name: '어린이집 상담', meetingIds: [m1.id] } });
+    assert.equal(group.res.status, 200);
+
+    // 1) transcript + summary + decision + to-do snippets with timestamps
+    //    (both meetings share the same analysis fixture, so both match)
+    const byPhoto = await app.req('GET', `/suite/meetings?q=${encodeURIComponent('사진')}`);
+    assert.equal(byPhoto.res.status, 200);
+    assert.equal(byPhoto.data.count, 2);
+    assert.equal(byPhoto.data.query, '사진');
+    const hit = byPhoto.data.meetings.find((m) => m.id === m1.id);
+    assert.ok(hit);
+    assert.ok(hit.matchCount >= 5);
+    const kinds = new Set(hit.matches.map((x) => x.kind));
+    for (const kind of ['summary', 'action', 'decision', 'utterance']) assert.ok(kinds.has(kind), `missing ${kind}`);
+    const uttMatch = hit.matches.find((x) => x.kind === 'utterance' && /제품 사진은/.test(x.text));
+    assert.equal(uttMatch.sec, 12);
+    assert.equal(uttMatch.speaker, '이서연');
+    assert.ok(uttMatch.utteranceId);
+    const actionMatch = hit.matches.find((x) => x.kind === 'action');
+    assert.equal(actionMatch.sec, 12);
+    assert.equal(actionMatch.speaker, '이서연');
+
+    // 2) case-insensitive title search (English)
+    const byTitle = await app.req('GET', '/suite/meetings?q=product%20launch');
+    assert.equal(byTitle.data.count, 1);
+    assert.equal(byTitle.data.meetings[0].id, m2.id);
+    assert.ok(byTitle.data.meetings[0].matches.some((x) => x.kind === 'title'));
+
+    // 3) renamed speaker name is searchable
+    const bySpeaker = await app.req('GET', `/suite/meetings?q=${encodeURIComponent('이서연')}`);
+    assert.equal(bySpeaker.data.count, 2);
+    const speakerHit = bySpeaker.data.meetings.find((m) => m.id === m1.id);
+    assert.ok(speakerHit.matches.some((x) => x.kind === 'speaker' && x.text === '이서연'));
+    assert.ok(speakerHit.matches.some((x) => x.kind === 'utterance' && x.speaker === '이서연'));
+
+    // 4) folder (묶음) name is searchable
+    const byGroup = await app.req('GET', `/suite/meetings?q=${encodeURIComponent('어린이집')}`);
+    assert.equal(byGroup.data.count, 1);
+    assert.equal(byGroup.data.meetings[0].id, m1.id);
+    assert.ok(byGroup.data.meetings[0].matches.some((x) => x.kind === 'group'));
+
+    // 5) multiple terms are AND-ed; a term that is missing excludes the meeting
+    const both = await app.req('GET', `/suite/meetings?q=${encodeURIComponent('사진 4시')}`);
+    assert.equal(both.data.count, 2);
+    const none = await app.req('GET', `/suite/meetings?q=${encodeURIComponent('사진 없는단어')}`);
+    assert.equal(none.data.count, 0);
+    assert.equal(none.data.meetings.length, 0);
+
+    // 6) plain list (no q) is unchanged and carries no search metadata
+    const plain = await app.req('GET', '/suite/meetings');
+    assert.equal(plain.data.count, 2);
+    assert.equal(plain.data.meetings[0].matches, undefined);
+
+    // 7) blank q behaves like no search
+    const blank = await app.req('GET', '/suite/meetings?q=%20%20');
+    assert.equal(blank.data.count, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test('Live defaults to chat when mode is omitted, even with a legacy stored translate setting', async () => {
+  const app = await startApp();
+  try {
+    // Store a legacy translate mode through the (backward-compatible) settings API
+    const legacy = await app.req('POST', '/suite/live/settings', { body: { mode: 'translate', pair: 'ko-en' } });
+    assert.equal(legacy.data.settings.mode, 'translate');
+
+    // Omitting mode must still run a normal chat exchange
+    const r = await app.req('POST', '/suite/live/text', { body: { text: '오늘 일정 알려줘' } });
+    assert.equal(r.res.status, 200);
+    assert.equal(r.data.mode, 'chat');
+    assert.equal(r.data.reply.text, '좋아요, 바로 알려드릴게요.');
+    assert.equal(r.data.translation, undefined);
+
+    // Explicit legacy translate still works for old app builds
+    const t = await app.req('POST', '/suite/live/text', { body: { text: '안녕하세요', mode: 'translate', pair: 'ko-en' } });
+    assert.equal(t.data.mode, 'translate');
+    assert.equal(t.data.translation, 'Hello, how are you?');
+  } finally {
+    await app.close();
+  }
+});
+
 test('POST /meetings/:id/ask answers with evidence timestamps; keyword fallback without key', async () => {
   const app = await startApp();
   try {

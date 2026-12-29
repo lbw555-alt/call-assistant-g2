@@ -427,6 +427,109 @@ p code {
   margin-bottom: 6px;
 }
 
+/* ---------- full-text meeting search ---------- */
+.search-card {
+  margin-bottom: 10px;
+}
+
+.search-row,
+.transcript-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.search-row input[type='search'],
+.transcript-search input[type='search'] {
+  flex: 1;
+}
+
+.search-ico {
+  flex: none;
+  font-size: 16px;
+  opacity: 0.8;
+}
+
+#meeting-search-status,
+#transcript-search-status {
+  margin-top: 6px;
+  display: block;
+}
+
+.transcript-search {
+  margin-bottom: 8px;
+}
+
+.transcript-search #transcript-search-status {
+  margin-top: 0;
+  flex: none;
+  white-space: nowrap;
+}
+
+.search-matches {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.match-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--card-2);
+  border: 1px solid var(--line);
+  cursor: pointer;
+}
+
+.match-row:hover,
+.match-row:active {
+  border-color: var(--accent-line);
+}
+
+.match-kind {
+  flex: none;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 999px;
+  padding: 1px 7px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.match-text {
+  flex: 1;
+  font-size: 13px;
+  color: #c9d6d0;
+  word-break: break-word;
+}
+
+.match-speaker {
+  color: var(--accent);
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.match-sec {
+  flex: none;
+  font-size: 12px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.match-more {
+  padding-left: 4px;
+}
+
+mark {
+  background: rgba(127, 227, 170, 0.28);
+  color: #eafff2;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
 .badge {
   display: inline-block;
   font-size: 11px;

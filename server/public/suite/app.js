@@ -5,7 +5,6 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 const CODE_KEY = 'g2suiteCode';
 const TTS_LANG = { ko: 'ko-KR', en: 'en-US', ja: 'ja-JP', zh: 'zh-CN', es: 'es-ES', fr: 'fr-FR', de: 'de-DE' };
-const LANG_TAG = { ko: 'KO', en: 'EN', ja: 'JA', zh: 'ZH', es: 'ES', fr: 'FR', de: 'DE' };
 const PLAYER_RATES = [1, 1.25, 1.5, 2, 0.75];
 
 const state = {
@@ -24,6 +23,9 @@ const state = {
     mic: null,
   },
   meetings: [],
+  meetingsQuery: '',
+  searchQuery: '',
+  searchResults: null,
   detail: {
     id: null,
     meeting: null,
@@ -35,6 +37,8 @@ const state = {
     busy: false,
     audioTime: 0,
     speedIndex: 0,
+    transcriptQuery: '',
+    pendingSeek: null,
   },
   pendingFile: null,
   webRec: null,
@@ -163,6 +167,46 @@ function safeFileName(name) {
   return String(name || 'meeting').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
 }
 
+/** Split a search query into lowercase terms (max 6), like the server. */
+function searchTerms(query) {
+  const out = [];
+  for (const part of String(query || '').toLowerCase().split(/\s+/)) {
+    const t = part.trim();
+    if (t && !out.includes(t)) out.push(t);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+/** Escape a string for use inside a RegExp. */
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** HTML-escaped text with search terms wrapped in <mark>. */
+function highlightText(text, query) {
+  const safe = esc(text);
+  const terms = searchTerms(query);
+  if (terms.length === 0) return safe;
+  const pattern = terms.map((t) => escapeRegExp(esc(t))).join('|');
+  try {
+    return safe.replace(new RegExp(`(${pattern})`, 'gi'), '<mark>$1</mark>');
+  } catch {
+    return safe;
+  }
+}
+
+function debounce(fn, ms = 250) {
+  let timer = null;
+  return (...args) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn(...args);
+    }, ms);
+  };
+}
+
 // ------------------------------------------------------------------ gate / connection
 
 function showGate(isSettings = false) {
@@ -231,7 +275,7 @@ function switchTab(tab) {
     renderGroupPicker();
   } else if (tab === 'groups') {
     loadGroups();
-    loadMeetings(true);
+    loadMeetings(true, { all: true });
   } else if (tab === 'backup') {
     refreshBackupStatus();
   }
@@ -241,13 +285,11 @@ function switchTab(tab) {
 
 function renderLiveSettings() {
   const s = state.live.settings;
-  $$('#live-mode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === s.mode));
-  $('#live-pair').value = s.pair || 'ko-en';
   const ttsBtn = $('#btn-tts');
   ttsBtn.textContent = s.ttsEnabled ? '🔊 폰 TTS: 켜짐' : '🔇 폰 TTS: 꺼짐';
   ttsBtn.classList.toggle('on', s.ttsEnabled === true);
   $('#live-status').textContent = state.live.loaded
-    ? `${s.mode === 'translate' ? '양방향 통역' : '일반 대화'} · ${s.pairLabel || s.pair}${s.ttsEnabled ? ' · 폰 TTS 켜짐' : ''}`
+    ? `Live AI 대화${s.ttsEnabled ? ' · 폰 TTS 켜짐' : ''}`
     : '연결 확인 중…';
 }
 
@@ -263,19 +305,16 @@ function renderLiveMessages() {
   box.innerHTML = msgs
     .map((m) => {
       if (m.role === 'user') {
-        const tag = m.mode === 'translate' ? `말함${m.lang ? ' ' + (LANG_TAG[m.lang] || m.lang) : ''}` : '나';
         return `<div class="bubble user">
-          <div class="meta"><span class="tag">${esc(tag)}</span><span>${esc(fmtKst(m.createdAt).slice(11))}</span></div>
+          <div class="meta"><span class="tag">나</span><span>${esc(fmtKst(m.createdAt).slice(11))}</span></div>
           <div class="txt">${esc(m.text)}</div>
         </div>`;
       }
-      const tag = m.mode === 'translate' ? `통역 ${LANG_TAG[m.lang] || m.lang || ''}` : '백곰';
-      const original = m.mode === 'translate' && m.transcript ? `<div class="muted small" style="margin-top:4px">원문: ${esc(m.transcript)}</div>` : '';
       return `<div class="bubble assistant">
-        <div class="meta"><span class="tag">${esc(tag)}</span><span>${esc(fmtKst(m.createdAt).slice(11))}</span>
+        <div class="meta"><span class="tag">백곰</span><span>${esc(fmtKst(m.createdAt).slice(11))}</span>
           <button type="button" class="ghost listen" data-act="listen" data-seq="${m.seq}">🔊 듣기</button>
         </div>
-        <div class="txt">${esc(m.text)}</div>${original}
+        <div class="txt">${esc(m.text)}</div>
       </div>`;
     })
     .join('');
@@ -349,26 +388,6 @@ async function pollLive() {
   }
 }
 
-async function setLiveMode(mode) {
-  try {
-    const data = await api('/suite/live/settings', { method: 'POST', json: { mode } });
-    state.live.settings = data.settings;
-    renderLiveSettings();
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
-async function setLivePair(pair) {
-  try {
-    const data = await api('/suite/live/settings', { method: 'POST', json: { pair } });
-    state.live.settings = data.settings;
-    renderLiveSettings();
-  } catch (err) {
-    toast(err.message);
-  }
-}
-
 async function toggleTts() {
   // Enabling TTS is a user gesture — it also unlocks speechSynthesis on mobile browsers.
   const next = !state.live.settings.ttsEnabled;
@@ -378,7 +397,7 @@ async function toggleTts() {
     if (next) {
       state.live.spokenSeq = Math.max(state.live.seq, ...(state.live.messages || []).map((m) => m.seq), 0);
       speakText('음성 출력을 켰습니다.', 'ko');
-      toast('폰 TTS를 켰습니다. 새 답변·번역문을 읽어 줍니다.');
+      toast('폰 TTS를 켰습니다. 새 답변을 읽어 줍니다.');
     } else {
       if ('speechSynthesis' in window) window.speechSynthesis.cancel();
       toast('폰 TTS를 껐습니다.');
@@ -397,7 +416,7 @@ async function sendLiveText(text) {
   try {
     await api('/suite/live/text', {
       method: 'POST',
-      json: { text: clean, mode: state.live.settings.mode, pair: state.live.settings.pair, source: 'web' },
+      json: { text: clean, source: 'web' },
     });
     state.live.dirty = true;
     await pollLive();
@@ -462,11 +481,7 @@ function stopLiveMic() {
 async function uploadLiveAudio(blob) {
   $('#live-mic-status').textContent = 'AI가 듣고 처리하는 중…';
   try {
-    const qs = new URLSearchParams({
-      mode: state.live.settings.mode,
-      pair: state.live.settings.pair,
-      source: 'web',
-    });
+    const qs = new URLSearchParams({ source: 'web' });
     await api(`/suite/live/audio?${qs.toString()}`, {
       method: 'POST',
       headers: { 'Content-Type': blob.type || 'audio/webm' },
@@ -483,11 +498,19 @@ async function uploadLiveAudio(blob) {
 
 // ------------------------------------------------------------------ Meetings list
 
-async function loadMeetings(render = true) {
+async function loadMeetings(render = true, opts = {}) {
   if (!state.code) return;
+  const q = opts.all ? '' : state.meetingsQuery.trim();
   try {
-    const data = await api('/suite/meetings');
-    state.meetings = data.meetings || [];
+    const data = await api(q ? `/suite/meetings?q=${encodeURIComponent(q)}` : '/suite/meetings');
+    if (q) {
+      state.searchResults = data.meetings || [];
+      state.searchQuery = q;
+    } else {
+      state.meetings = data.meetings || [];
+      state.searchResults = null;
+      state.searchQuery = '';
+    }
     if (render) {
       renderMeetingsList();
       renderGroupPicker();
@@ -502,33 +525,71 @@ function statusBadge(status) {
   return `<span class="badge ${esc(status)}">${esc(label)}</span>`;
 }
 
+function matchRowHtml(meeting, mt) {
+  const sec = mt.sec !== null && mt.sec !== undefined && Number.isFinite(Number(mt.sec)) ? Number(mt.sec) : null;
+  const who = mt.speaker ? `<b class="match-speaker">${esc(mt.speaker)}</b> ` : '';
+  return `<div class="match-row" data-meeting="${esc(meeting.id)}" ${sec !== null ? `data-sec="${sec}"` : ''}>
+    <span class="match-kind">${esc(mt.label || mt.kind)}</span>
+    <span class="match-text">${who}${highlightText(mt.text, state.searchQuery)}</span>
+    ${sec !== null ? `<span class="match-sec">▶ ${esc(fmtClock(sec))}</span>` : ''}
+  </div>`;
+}
+
+function meetingCardHtml(m, { searching = false } = {}) {
+  const dur = m.durationSec ? fmtKoreanDuration(m.durationSec) : '길이 미상';
+  const date = fmtKoreanDate(m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt);
+  const folder = m.groupInfo ? `📁 ${esc(m.groupInfo.name)} · ${m.groupInfo.order}차` : '';
+  const counts = [
+    m.utteranceCount ? `발언 ${m.utteranceCount}` : '',
+    m.decisionCount ? `결정 ${m.decisionCount}` : '',
+    m.actionCount ? `할 일 ${m.actionCount}` : '',
+    m.bookmarkCount ? `★ ${m.bookmarkCount}` : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  let body;
+  if (searching) {
+    const matches = m.matches || [];
+    const shown = matches.slice(0, 6);
+    const total = Math.max(m.matchCount || 0, matches.length);
+    body = `<div class="search-matches">
+      ${shown.map((mt) => matchRowHtml(m, mt)).join('')}
+      ${total > shown.length ? `<div class="muted small match-more">+ ${total - shown.length}개 더 매칭</div>` : ''}
+    </div>`;
+  } else {
+    body = m.summaryPreview
+      ? `<div class="muted small">${esc(m.summaryPreview)}</div>`
+      : '<div class="muted small">아직 요약이 없습니다.</div>';
+  }
+  return `<div class="meeting-card" data-meeting="${esc(m.id)}">
+    <h3>${esc(m.title)}</h3>
+    <div class="meta">${statusBadge(m.status)}<span>${esc(date)}</span><span>${esc(dur)}</span>${folder ? `<span>${folder}</span>` : ''}<span>${esc(counts)}</span></div>
+    ${body}
+  </div>`;
+}
+
 function renderMeetingsList() {
   const box = $('#meetings-list');
   if (!box) return;
-  if (state.meetings.length === 0) {
-    box.innerHTML = `<div class="card muted">저장된 회의록이 아직 없습니다. 안경에서 회의를 녹음하거나 위에서 오디오를 올려 보세요.</div>`;
+  const statusEl = $('#meeting-search-status');
+  const clearBtn = $('#meeting-search-clear');
+  const searching = Boolean(state.searchQuery);
+  if (clearBtn) clearBtn.classList.toggle('hidden', !state.meetingsQuery.trim());
+  const list = searching ? state.searchResults || [] : state.meetings;
+  if (statusEl) {
+    statusEl.textContent = searching
+      ? `“${state.searchQuery}” 검색 결과: ${list.length}개 회의`
+      : state.meetings.length
+        ? `전체 ${state.meetings.length}개 회의록`
+        : '';
+  }
+  if (list.length === 0) {
+    box.innerHTML = searching
+      ? `<div class="card muted">“${esc(state.searchQuery)}”와(과) 일치하는 회의록이 없습니다. 제목·묶음·요약·결정·할 일·대화록·화자를 검색합니다.</div>`
+      : `<div class="card muted">저장된 회의록이 아직 없습니다. 안경에서 회의를 녹음하거나 위에서 오디오를 올려 보세요.</div>`;
     return;
   }
-  box.innerHTML = state.meetings
-    .map((m) => {
-      const dur = m.durationSec ? fmtKoreanDuration(m.durationSec) : '길이 미상';
-      const date = fmtKoreanDate(m.recordedAt ? Date.parse(m.recordedAt) || m.createdAt : m.createdAt);
-      const folder = m.groupInfo ? `📁 ${esc(m.groupInfo.name)} · ${m.groupInfo.order}차` : '';
-      const counts = [
-        m.utteranceCount ? `발언 ${m.utteranceCount}` : '',
-        m.decisionCount ? `결정 ${m.decisionCount}` : '',
-        m.actionCount ? `할 일 ${m.actionCount}` : '',
-        m.bookmarkCount ? `★ ${m.bookmarkCount}` : '',
-      ]
-        .filter(Boolean)
-        .join(' · ');
-      return `<div class="meeting-card" data-meeting="${esc(m.id)}">
-        <h3>${esc(m.title)}</h3>
-        <div class="meta">${statusBadge(m.status)}<span>${esc(date)}</span><span>${esc(dur)}</span>${folder ? `<span>${folder}</span>` : ''}<span>${esc(counts)}</span></div>
-        ${m.summaryPreview ? `<div class="muted small">${esc(m.summaryPreview)}</div>` : '<div class="muted small">아직 요약이 없습니다.</div>'}
-      </div>`;
-    })
-    .join('');
+  box.innerHTML = list.map((m) => meetingCardHtml(m, { searching })).join('');
 }
 
 function renderGroupPicker() {
@@ -554,12 +615,14 @@ function showMeetingsList() {
   state.detail.selected = new Set();
   state.detail.ask = null;
   state.detail.tab = 'report';
+  state.detail.transcriptQuery = '';
+  state.detail.pendingSeek = null;
   $('#meeting-detail-view').classList.add('hidden');
   $('#meetings-list-view').classList.remove('hidden');
   loadMeetings(true);
 }
 
-async function openMeeting(id) {
+async function openMeeting(id, startSec = null) {
   if (!id) return;
   state.detail.id = id;
   state.detail.meeting = null;
@@ -569,6 +632,8 @@ async function openMeeting(id) {
   state.detail.ask = null;
   state.detail.audioTime = 0;
   state.detail.speedIndex = 0;
+  state.detail.transcriptQuery = '';
+  state.detail.pendingSeek = startSec !== null && Number.isFinite(Number(startSec)) ? Number(startSec) : null;
   pauseAudio();
   $('#meetings-list-view').classList.add('hidden');
   $('#meeting-detail-view').classList.remove('hidden');
@@ -583,7 +648,14 @@ async function loadMeetingDetail(id, forceRender = false) {
     if (state.detail.id !== id) return;
     const changed = JSON.stringify(data.meeting) !== JSON.stringify(state.detail.meeting);
     state.detail.meeting = data.meeting;
-    if (changed || forceRender) renderMeetingDetail();
+    if (changed || forceRender) {
+      renderMeetingDetail();
+      if (state.detail.pendingSeek !== null) {
+        const target = state.detail.pendingSeek;
+        state.detail.pendingSeek = null;
+        if (data.meeting.hasAudio) seekAudio(target);
+      }
+    }
   } catch (err) {
     if (state.detail.id === id) {
       $('#md-tab-body').innerHTML = `<div class="card error">${esc(err.message)}</div>`;
@@ -771,10 +843,64 @@ function buildReportTab(m) {
   return parts.join('');
 }
 
-function buildTranscriptTab(m) {
+function filteredUtterances(m) {
   const utterances = m.utterances || [];
+  const q = state.detail.transcriptQuery.trim().toLowerCase();
+  if (!q) return utterances;
+  return utterances.filter((u) => {
+    const name = String(u.speakerName || u.speaker || '').toLowerCase();
+    const text = String(u.text || '').toLowerCase();
+    return text.includes(q) || name.includes(q);
+  });
+}
+
+function transcriptRowsHtml(m) {
+  const utterances = m.utterances || [];
+  if (utterances.length === 0) return '<div class="muted small">대화록이 아직 없습니다.</div>';
+  const filtered = filteredUtterances(m);
+  if (filtered.length === 0) {
+    return `<div class="muted small">“${esc(state.detail.transcriptQuery.trim())}”와(과) 일치하는 발언이 없습니다.</div>`;
+  }
+  return filtered
+    .map((u) => {
+      const checked = state.detail.selected.has(u.id) ? 'checked' : '';
+      const ex = isExcludedUtterance(m, u);
+      const name = u.speakerName || u.speaker;
+      return `<div class="utt ${ex ? 'excluded' : ''}">
+        <input type="checkbox" data-utt="${esc(u.id)}" ${checked} aria-label="${esc(u.id)} 선택" />
+        <button type="button" class="time" data-act="seek" data-sec="${Number(u.startSec) || 0}" aria-label="${esc(fmtClock(u.startSec))}부터 재생">▶ ${esc(fmtClock(u.startSec))}</button>
+        <span class="spk">${highlightText(name, state.detail.transcriptQuery)}</span>
+        <span class="txt">${highlightText(u.text, state.detail.transcriptQuery)}${ex ? '<span class="ex-badge">제외됨</span>' : ''}</span>
+      </div>`;
+    })
+    .join('');
+}
+
+function transcriptSearchStatus(m) {
+  const utterances = m.utterances || [];
+  const q = state.detail.transcriptQuery.trim();
+  if (!q) return `발언 ${utterances.length}개`;
+  return `${filteredUtterances(m).length} / ${utterances.length}개 발언 매칭`;
+}
+
+function renderTranscriptList() {
+  const m = state.detail.meeting;
+  if (!m) return;
+  const list = $('#transcript-list');
+  if (list) list.innerHTML = transcriptRowsHtml(m);
+  const status = $('#transcript-search-status');
+  if (status) status.textContent = transcriptSearchStatus(m);
+  updateSelectionUI();
+}
+
+function buildTranscriptTab(m) {
   const excluded = m.excluded || { speakers: [], utteranceIds: [] };
   return `<div class="card">
+    <div class="transcript-search">
+      <span class="search-ico" aria-hidden="true">🔍</span>
+      <input id="transcript-search-input" type="search" placeholder="대화록에서 발언 검색 (내용·화자)" value="${esc(state.detail.transcriptQuery)}" autocomplete="off" enterkeyhint="search" />
+      <span class="muted small" id="transcript-search-status">${esc(transcriptSearchStatus(m))}</span>
+    </div>
     <div class="transcript-toolbar">
       <span class="muted small" id="sel-count">선택 ${state.detail.selected.size}개</span>
       <button type="button" class="ghost small" data-act="share-selected" data-needs-selection disabled>공유</button>
@@ -783,22 +909,7 @@ function buildTranscriptTab(m) {
       <button type="button" class="ghost small" data-act="md-selected" data-needs-selection disabled>MD</button>
       <button type="button" class="primary small" data-act="exclude-selected" data-needs-selection disabled>선택 발언 제외+재요약</button>
     </div>
-    ${
-      utterances.length === 0
-        ? '<div class="muted small">대화록이 아직 없습니다.</div>'
-        : utterances
-            .map((u) => {
-              const checked = state.detail.selected.has(u.id) ? 'checked' : '';
-              const ex = isExcludedUtterance(m, u);
-              return `<div class="utt ${ex ? 'excluded' : ''}">
-                <input type="checkbox" data-utt="${esc(u.id)}" ${checked} aria-label="${esc(u.id)} 선택" />
-                <button type="button" class="time" data-act="seek" data-sec="${Number(u.startSec) || 0}">${esc(fmtClock(u.startSec))}</button>
-                <span class="spk">${esc(u.speakerName || u.speaker)}</span>
-                <span class="txt">${esc(u.text)}${ex ? '<span class="ex-badge">제외됨</span>' : ''}</span>
-              </div>`;
-            })
-            .join('')
-    }
+    <div id="transcript-list">${transcriptRowsHtml(m)}</div>
     ${
       excluded.utteranceIds.length
         ? `<div class="muted small" style="margin-top:8px">개별 제외된 발언: ${excluded.utteranceIds.map(esc).join(', ')} · ‘화자’ 탭의 ‘제외 모두 해제 후 재요약’으로 되돌릴 수 있습니다.</div>`
@@ -1547,7 +1658,7 @@ async function createGroup() {
     $('#group-name-input').value = '';
     toast('묶음을 만들었습니다.');
     await loadGroups();
-    await loadMeetings(true);
+    await loadMeetings(true, { all: true });
   } catch (err) {
     toast(err.message);
   }
@@ -1575,7 +1686,7 @@ async function deleteGroup(id) {
   try {
     await api(`/suite/groups/${encodeURIComponent(id)}`, { method: 'DELETE' });
     await loadGroups();
-    await loadMeetings(true);
+    await loadMeetings(true, { all: true });
     toast('묶음을 삭제했습니다.');
   } catch (err) {
     toast(err.message);
@@ -1632,8 +1743,6 @@ function bindEvents() {
   $$('#tabs button').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
 
   // Live
-  $$('#live-mode button').forEach((b) => b.addEventListener('click', () => setLiveMode(b.dataset.mode)));
-  $('#live-pair').addEventListener('change', (e) => setLivePair(e.target.value));
   $('#btn-tts').addEventListener('click', toggleTts);
   $('#btn-live-replay').addEventListener('click', replayLast);
   $('#btn-live-mic').addEventListener('click', () => {
@@ -1679,8 +1788,36 @@ function bindEvents() {
   });
   $('#meetings-list').addEventListener('click', (e) => {
     const card = e.target.closest('[data-meeting]');
-    if (card) openMeeting(card.dataset.meeting);
+    if (card) openMeeting(card.dataset.meeting, card.dataset.sec ?? null);
   });
+
+  // Meetings full-text search (debounced; Enter searches immediately)
+  const meetingSearchInput = $('#meeting-search-input');
+  const meetingSearchClear = $('#meeting-search-clear');
+  const runMeetingSearch = debounce(() => loadMeetings(true), 260);
+  if (meetingSearchInput) {
+    meetingSearchInput.addEventListener('input', () => {
+      state.meetingsQuery = meetingSearchInput.value;
+      meetingSearchClear.classList.toggle('hidden', !meetingSearchInput.value.trim());
+      runMeetingSearch();
+    });
+    meetingSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        state.meetingsQuery = meetingSearchInput.value;
+        loadMeetings(true);
+      }
+    });
+  }
+  if (meetingSearchClear) {
+    meetingSearchClear.addEventListener('click', () => {
+      meetingSearchInput.value = '';
+      state.meetingsQuery = '';
+      meetingSearchClear.classList.add('hidden');
+      loadMeetings(true);
+      meetingSearchInput.focus();
+    });
+  }
   $('#btn-back-meetings').addEventListener('click', showMeetingsList);
 
   // Meeting detail shell
@@ -1717,6 +1854,12 @@ function bindEvents() {
     if (cb.checked) state.detail.selected.add(cb.dataset.utt);
     else state.detail.selected.delete(cb.dataset.utt);
     updateSelectionUI();
+  });
+  detailView.addEventListener('input', (e) => {
+    if (e.target.id === 'transcript-search-input') {
+      state.detail.transcriptQuery = e.target.value;
+      renderTranscriptList();
+    }
   });
   detailView.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && e.target.closest('[data-act="seek"]')) {

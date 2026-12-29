@@ -3,8 +3,10 @@
 /**
  * Gemini helpers for the G2 Suite routes (`/suite/*`).
  *
- *   - Live conversation (text / audio): short subtitle-style answers
- *   - Live bidirectional translation (ko<->en by default, more pairs supported)
+ *   - Live conversation (text / audio): short subtitle-style answers — this is
+ *     the default and the only mode the dashboard and glasses app expose
+ *   - Live bidirectional translation helpers: kept only for backward
+ *     compatibility with older app builds; not used by the current UI
  *   - Meeting analysis: speaker-labelled utterances with timestamps, decisions,
  *     action items (owner / due / evidence), summary, key moments
  *   - Re-summarize after excluding speakers / utterances

@@ -18,7 +18,7 @@ export const MAX_PAGE_BYTES = 950
 export const MAX_BODY_LINES = MAX_SCREEN_LINES - 3 // 7
 export const MAX_BODY_BYTES = 700
 
-export const MENU_ITEMS = ['Live · 일반 대화', 'Live · 한↔영 통역', '회의록 녹음'] as const
+export const MENU_ITEMS = ['Live · AI 대화', '회의록 녹음'] as const
 
 const ASCII_WIDTHS = [
   5, 4, 6, 15, 13, 14, 16, 4, 7, 7, 8, 10, 5, 10, 5, 8, 12, 8, 12, 12, 13, 12, 12, 13, 12, 12, 4, 5, 10, 10, 10,
@@ -177,19 +177,16 @@ export function buildLivePages(messages: LiveMessage[]): string[] {
     if (!text) continue
     if (msg.role === 'user') {
       const next = list[i + 1]
-      const uLabel = msg.mode === 'translate' ? '말함' : '나'
       if (next && next.role === 'assistant') {
         const rText = limitChars((next.text || '').replace(/\s*\r?\n\s*/g, ' ').trim(), 260)
-        const rLabel = next.mode === 'translate' ? '통역' : '백곰'
-        if (rText) turns.push(`[${uLabel}] ${text}\n[${rLabel}] ${rText}`)
-        else turns.push(`[${uLabel}] ${text}`)
+        if (rText) turns.push(`[나] ${text}\n[백곰] ${rText}`)
+        else turns.push(`[나] ${text}`)
         i += 1
       } else {
-        turns.push(`[${uLabel}] ${text}`)
+        turns.push(`[나] ${text}`)
       }
     } else {
-      const rLabel = msg.mode === 'translate' ? '통역' : '백곰'
-      turns.push(`[${rLabel}] ${text}`)
+      turns.push(`[백곰] ${text}`)
     }
   }
   if (turns.length === 0) return ['아직 대화가 없습니다.\n탭을 눌러 말해 보세요.']

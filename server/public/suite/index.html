@@ -14,7 +14,7 @@
         <span class="brand-mark">🐻</span>
         <div>
           <h1>백곰 G2 스위트</h1>
-          <p>Live 통화·통역 · 실전형 회의록</p>
+          <p>Live AI 대화 · 실전형 회의록</p>
         </div>
       </div>
       <button id="btn-settings" class="ghost small" type="button">연결 설정</button>
@@ -46,26 +46,12 @@
       <section id="tab-live" class="panel">
         <div class="card live-head">
           <div class="row space-between wrap">
-            <div class="seg" id="live-mode" role="group" aria-label="Live 모드">
-              <button type="button" data-mode="chat">일반 대화</button>
-              <button type="button" data-mode="translate">양방향 통역</button>
-            </div>
-            <select id="live-pair" aria-label="통역 언어 쌍">
-              <option value="ko-en">한국어 ↔ English</option>
-              <option value="ko-ja">한국어 ↔ 日本語</option>
-              <option value="ko-zh">한국어 ↔ 中文</option>
-              <option value="en-ja">English ↔ 日本語</option>
-              <option value="en-zh">English ↔ 中文</option>
-            </select>
-          </div>
-          <div class="row space-between wrap" style="margin-top: 10px">
             <button type="button" id="btn-tts" class="chip">폰 TTS: 꺼짐</button>
             <span class="muted small" id="live-status">연결 확인 중…</span>
           </div>
           <p class="hint">
-            안경의 <b>백곰 G2 스위트</b> 앱에서 말하면 결과가 여기와 안경에 함께 표시됩니다. <b>폰 TTS</b>를 켜면 답변·번역문을 이 폰의
-            스피커/이어폰으로 읽어 줍니다(안경에서 길게 누르기로도 켜고 끌 수 있어요). 통역 모드에서는 한국어를 말하면 영어로, 영어를
-            말하면 한국어로 번역합니다.
+            안경의 <b>백곰 G2 스위트</b> 앱에서 말하면 결과가 여기와 안경에 함께 표시됩니다. <b>폰 TTS</b>를 켜면 답변을 이 폰의
+            스피커/이어폰으로 읽어 줍니다(안경에서 길게 누르기로도 켜고 끌 수 있어요).
           </p>
         </div>
 
@@ -77,7 +63,7 @@
             <button type="button" id="btn-live-replay" class="ghost">🔊 마지막 답 듣기</button>
           </div>
           <form id="live-text-form" class="row" style="margin-top: 10px">
-            <input id="live-text-input" type="text" placeholder="텍스트로 말하기 (예: 오늘 일정 알려줘 / How are you?)" autocomplete="off" />
+            <input id="live-text-input" type="text" placeholder="텍스트로 말하기 (예: 오늘 일정 알려줘)" autocomplete="off" />
             <button type="submit" class="primary">보내기</button>
           </form>
           <div class="row space-between" style="margin-top: 8px">
@@ -90,6 +76,14 @@
       <!-- ===================== 회의록 ===================== -->
       <section id="tab-meetings" class="panel hidden">
         <div id="meetings-list-view">
+          <div class="card search-card">
+            <div class="search-row">
+              <span class="search-ico" aria-hidden="true">🔍</span>
+              <input id="meeting-search-input" type="search" placeholder="회의록 전체 검색 (제목·요약·대화록·화자)" autocomplete="off" enterkeyhint="search" />
+              <button type="button" id="meeting-search-clear" class="ghost small hidden">지우기</button>
+            </div>
+            <div class="muted small" id="meeting-search-status"></div>
+          </div>
           <div class="card">
             <h2>새 회의 녹음 올리기</h2>
             <div class="row wrap">
